@@ -6,6 +6,13 @@
 
 namespace gridlet::ui {
 
+// Three mutually exclusive top-level working modes.
+enum class MainMode : int {
+    Pads = 0,     // 4x4 drum rack, per-pad MIDI notes
+    PolyKeys = 1, // Chromatic keyboard on the selected pad
+    Slice = 2     // Ableton Simpler-style slicing on the selected pad
+};
+
 constexpr ImU32 kColBg        = IM_COL32(0x12, 0x13, 0x16, 0xFF);
 constexpr ImU32 kColSurface   = IM_COL32(0x1A, 0x1C, 0x21, 0xFF);
 constexpr ImU32 kColSurfaceHi = IM_COL32(0x22, 0x25, 0x2C, 0xFF);

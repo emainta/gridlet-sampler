@@ -17,6 +17,7 @@ struct KitState {
     int selectedPad = 0;
     int selectedBank = 0;
     bool polyMode = false;
+    bool sliceMode = false;
     bool autoplay = true;
     bool showEnvOverlay = true;
     float masterGainDb = 0.0f;
@@ -116,6 +117,7 @@ inline std::string serialize(const KitState& state) {
        << ",\"selectedPad\":" << state.selectedPad
        << ",\"selectedBank\":" << state.selectedBank
        << ",\"polyMode\":" << (state.polyMode ? 1 : 0)
+       << ",\"sliceMode\":" << (state.sliceMode ? 1 : 0)
        << ",\"autoplay\":" << (state.autoplay ? 1 : 0)
        << ",\"showEnv\":" << (state.showEnvOverlay ? 1 : 0)
        << ",\"masterGainDb\":" << state.masterGainDb
@@ -266,6 +268,7 @@ inline bool deserialize(const std::string& json, KitState& outState) {
     if (detail::findNumber(json, "selectedBank", num)) outState.selectedBank = std::clamp(static_cast<int>(num), 0, kNumBanks - 1);
     if (detail::findNumber(json, "polyMode", num))     outState.polyMode = (num != 0.0);
     if (detail::findNumber(json, "chromaticFocus", num)) outState.polyMode = (num != 0.0); // v1 compat
+    if (detail::findNumber(json, "sliceMode", num))    outState.sliceMode = (num != 0.0);
     if (detail::findNumber(json, "autoplay", num))     outState.autoplay = (num != 0.0);
     if (detail::findNumber(json, "showEnv", num))      outState.showEnvOverlay = (num != 0.0);
     if (detail::findNumber(json, "masterGainDb", num)) outState.masterGainDb = std::clamp(static_cast<float>(num), -48.0f, 12.0f);

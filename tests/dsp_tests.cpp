@@ -4,6 +4,7 @@
 #include "Filter.hpp"
 #include "KitArchive.hpp"
 #include "PadEngine.hpp"
+#include "PitchDetector.hpp"
 #include "SampleData.hpp"
 #include "SliceDetector.hpp"
 #include "StateSerializer.hpp"
@@ -506,6 +507,62 @@ static void testSliceStateV3AndBackwardCompat() {
     CHECK(legacyState.pads[0].mode != PlayMode::Slice, "Legacy pad is not in Slice mode");
 }
 
+static void testSliceDetectorRangeAndPitch() {
+    constexpr uint32_t kSr = 44100;
+    std::vector<float> loop(kSr, 0.0f);
+    for (int hit = 0; hit < 4; ++hit) {
+        const uint32_t base = static_cast<uint32_t>(hit * (kSr / 4));
+        for (uint32_t i = 0; i < 2000 && base + i < kSr; ++i) {
+            loop[base + i] = std::exp(-static_cast<float>(i) / 400.0f);
+        }
+    }
+    auto sample = SampleData::createFromInterleaved(loop.data(), kSr, 1, kSr, "loop4.wav", 1);
+
+    // Slicing restricted to [0.25, 0.75] must anchor at 0.25 and never exceed 0.75
+    const SliceResult ranged = SliceDetector::detectTransients(*sample, 0.6f, 16, 0.0f, 0.25f, 0.75f);
+    CHECK(std::abs(ranged.markers[0] - 0.25f) < 1e-5f, "Ranged transients anchor marker 1 at startNorm");
+    CHECK(ranged.numSlices >= 2, "Ranged transients find impulses inside [S, E]");
+    for (int i = 0; i < ranged.numSlices; ++i) {
+        const float m = ranged.markers[static_cast<size_t>(i)];
+        CHECK(m >= 0.25f - 1e-5f && m <= 0.75f + 1e-5f, "Ranged markers stay inside [S, E]");
+    }
+
+    const SliceResult grid = SliceDetector::detectRegions(8, 0.25f, 0.75f);
+    CHECK(grid.numSlices == 8, "Ranged grid returns 8 slices");
+    CHECK(std::abs(grid.markers[0] - 0.25f) < 1e-5f, "Ranged grid starts at startNorm");
+    CHECK(std::abs(grid.markers[4] - 0.5f) < 1e-5f, "Ranged grid midpoint is 0.5");
+    CHECK(grid.markers[7] < 0.75f, "Ranged grid last cut stays before endNorm");
+
+    // Pitch detection on A3 (220 Hz, MIDI 57)
+    constexpr float kFreq = 220.0f;
+    std::vector<float> sine(kSr, 0.0f);
+    for (uint32_t i = 0; i < kSr; ++i) {
+        sine[static_cast<size_t>(i)] = 0.6f * std::sin(6.28318530718f * kFreq * static_cast<float>(i) / static_cast<float>(kSr));
+    }
+    auto tone = SampleData::createFromInterleaved(sine.data(), kSr, 1, kSr, "a3.wav", 1);
+    const PitchResult pitch = detectFundamental(*tone, 0.0f, 1.0f);
+    CHECK(pitch.valid, "Pitch detector finds a valid fundamental on a sine wave");
+    CHECK(std::abs(pitch.midiNote - 57.0f) < 0.3f, "Pitch detector identifies A3 (MIDI 57)");
+    CHECK(std::abs(pitch.frequency - kFreq) < 1.0f, "Pitch detector frequency accurate within 1 Hz");
+
+    std::vector<float> silence(kSr, 0.0f);
+    auto silent = SampleData::createFromInterleaved(silence.data(), kSr, 1, kSr, "silence.wav", 1);
+    CHECK(!detectFundamental(*silent).valid, "Pitch detector rejects silence");
+
+    // Exclusive main mode & custom bank mapping round-trip in JSON v3
+    KitState src;
+    src.sliceMode = true;
+    src.pads[0].midiNote = 48;
+    src.pads[1].midiNote = 55;
+    src.pads[16].midiNote = 72;
+    const std::string json = StateSerializer::serialize(src);
+    KitState dst;
+    CHECK(StateSerializer::deserialize(json, dst), "JSON with sliceMode and custom bank mapping deserializes");
+    CHECK(dst.sliceMode == true, "sliceMode round-trips");
+    CHECK(dst.pads[0].midiNote == 48 && dst.pads[1].midiNote == 55 && dst.pads[16].midiNote == 72,
+          "Custom bank start notes and spacing round-trip");
+}
+
 int main() {
     testEnvelope();
     testFilter();
@@ -517,12 +574,13 @@ int main() {
     testSlicePlaybackModes();
     testOneShotEnvelope();
     testSliceStateV3AndBackwardCompat();
+    testSliceDetectorRangeAndPitch();
     testResamplingAndReverse();
     testCorruptAndMissingFiles();
     testStateSerializationAndZip();
 
     if (gFailures == 0) {
-        std::cout << "All Gridlet Sampler v0.4 DSP tests passed.\n";
+        std::cout << "All Gridlet Sampler v0.5 DSP tests passed.\n";
         return 0;
     }
     std::cerr << gFailures << " test(s) failed.\n";

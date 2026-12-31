@@ -49,7 +49,7 @@ protected:
     const char* getMaker() const override { return DISTRHO_PLUGIN_BRAND; }
     const char* getHomePage() const override { return DISTRHO_PLUGIN_URI; }
     const char* getLicense() const override { return "ISC"; }
-    uint32_t getVersion() const override { return d_version(0, 4, 0); }
+    uint32_t getVersion() const override { return d_version(0, 5, 0); }
     int64_t getUniqueId() const override { return d_cconst('G', 'r', 'd', 'S'); }
 
     void initAudioPort(bool input, uint32_t index, AudioPort& port) override {
@@ -135,7 +135,7 @@ protected:
             return;
         }
 
-        if (index >= kPlayheadParamsBase && index < kTotalParams) {
+        if (index >= kPlayheadParamsBase && index < kParamSliceMode) {
             const uint32_t v = index - kPlayheadParamsBase;
             char nameBuf[32], symBuf[32];
             std::snprintf(nameBuf, sizeof(nameBuf), "Voice %u Playhead", v + 1);
@@ -144,6 +144,13 @@ protected:
             param.symbol = symBuf;
             param.hints = kParameterIsOutput;
             param.ranges = {-1.0f, -1.0f, 1.0f};
+            return;
+        }
+        if (index == kParamSliceMode) {
+            param.name = "Slice Mode";
+            param.symbol = "slice_mode";
+            param.hints = kParameterIsBoolean;
+            param.ranges = {0.0f, 0.0f, 1.0f};
             return;
         }
     }
@@ -165,11 +172,12 @@ protected:
             return fPads[static_cast<size_t>(padIdx)].getTriggerLevel();
         }
 
-        if (index >= kPlayheadParamsBase && index < kTotalParams) {
+        if (index >= kPlayheadParamsBase && index < kParamSliceMode) {
             const int sel = std::clamp(fSelectedPad.load(std::memory_order_relaxed), 0, kNumPads - 1);
             const int v = static_cast<int>(index - kPlayheadParamsBase);
             return fPads[static_cast<size_t>(sel)].getVoicePlayheadNorm(v);
         }
+        if (index == kParamSliceMode) return fSliceMode.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
 
         return 0.0f;
     }
@@ -186,7 +194,15 @@ protected:
             return;
         }
         if (index == kParamPolyMode) {
-            fPolyMode.store(value >= 0.5f, std::memory_order_relaxed);
+            const bool on = (value >= 0.5f);
+            fPolyMode.store(on, std::memory_order_relaxed);
+            if (on) fSliceMode.store(false, std::memory_order_relaxed);
+            return;
+        }
+        if (index == kParamSliceMode) {
+            const bool on = (value >= 0.5f);
+            fSliceMode.store(on, std::memory_order_relaxed);
+            if (on) fPolyMode.store(false, std::memory_order_relaxed);
             return;
         }
         if (index == kParamAutoplay) {
@@ -277,7 +293,8 @@ protected:
             if (gridlet::StateSerializer::deserialize(v, ks)) {
                 fSelectedPad.store(ks.selectedPad, std::memory_order_relaxed);
                 fSelectedBank.store(ks.selectedBank, std::memory_order_relaxed);
-                fPolyMode.store(ks.polyMode, std::memory_order_relaxed);
+                fPolyMode.store(ks.polyMode && !ks.sliceMode, std::memory_order_relaxed);
+                fSliceMode.store(ks.sliceMode, std::memory_order_relaxed);
                 fAutoplay.store(ks.autoplay, std::memory_order_relaxed);
                 fShowEnvOverlay.store(ks.showEnvOverlay, std::memory_order_relaxed);
                 fMasterGainDb.store(ks.masterGainDb, std::memory_order_relaxed);
@@ -307,6 +324,7 @@ protected:
             ks.selectedPad = fSelectedPad.load(std::memory_order_relaxed);
             ks.selectedBank = fSelectedBank.load(std::memory_order_relaxed);
             ks.polyMode = fPolyMode.load(std::memory_order_relaxed);
+            ks.sliceMode = fSliceMode.load(std::memory_order_relaxed);
             ks.autoplay = fAutoplay.load(std::memory_order_relaxed);
             ks.showEnvOverlay = fShowEnvOverlay.load(std::memory_order_relaxed);
             ks.masterGainDb = fMasterGainDb.load(std::memory_order_relaxed);
@@ -357,7 +375,16 @@ protected:
         // Handle UI audition trigger
         if (fPendingAudition.exchange(false, std::memory_order_acquire)) {
             const int sel = std::clamp(fSelectedPad.load(std::memory_order_relaxed), 0, gridlet::kNumPads - 1);
-            triggerPad(sel, static_cast<uint8_t>(fPads[static_cast<size_t>(sel)].getParams().midiNote), 0.95f, 0.0f);
+            const gridlet::PadParams& sp = fPads[static_cast<size_t>(sel)].getParams();
+            if (fSliceMode.load(std::memory_order_relaxed) && sp.mode == gridlet::PlayMode::Slice && sp.numSlices > 0) {
+                const float s0 = std::clamp(sp.sliceMarkers[0], sp.startNorm, sp.endNorm);
+                const float e0 = (sp.slicePlayback == gridlet::SlicePlayback::Thru)
+                    ? 1.0f
+                    : std::clamp((sp.numSlices > 1) ? sp.sliceMarkers[1] : sp.endNorm, s0, sp.endNorm);
+                triggerPad(sel, 36, 0.95f, 0.0f, s0, e0);
+            } else {
+                triggerPad(sel, static_cast<uint8_t>(sp.midiNote), 0.95f, 0.0f);
+            }
         }
 
         const bool anySolo = computeAnySolo();
@@ -501,24 +528,28 @@ private:
         if (isNoteOn) {
             const float normVel = static_cast<float>(vel) / 127.0f;
 
-            // Precedenza routing MIDI in modalita' Slice: C1..D#2 (36..36+numSlices-1)
-            // attivano direttamente lo slice corrispondente anche senza Poly Keys.
+            // Exclusive Slice main mode: C1..D#2 (36..36+numSlices-1) play the
+            // corresponding slice of the selected pad within [startNorm, endNorm].
             const int selPad = std::clamp(fSelectedPad.load(std::memory_order_relaxed), 0, gridlet::kNumPads - 1);
             const gridlet::PadParams& selParams = fPads[static_cast<size_t>(selPad)].getParams();
             const int numSlices = std::clamp(selParams.numSlices, 1, gridlet::kMaxSlices);
-            if (selParams.mode == gridlet::PlayMode::Slice &&
+            const bool sliceMode = fSliceMode.load(std::memory_order_relaxed);
+            if (sliceMode && selParams.mode == gridlet::PlayMode::Slice &&
                 note >= 36 && static_cast<int>(note) < 36 + numSlices) {
                 const int sliceIdx = static_cast<int>(note) - 36;
-                const float startNorm = std::clamp(selParams.sliceMarkers[static_cast<size_t>(sliceIdx)], 0.0f, 1.0f);
-                const float endNorm = (selParams.slicePlayback == gridlet::SlicePlayback::Thru ||
-                                       sliceIdx + 1 >= numSlices)
+                const float startNorm = std::clamp(selParams.sliceMarkers[static_cast<size_t>(sliceIdx)],
+                                                   selParams.startNorm, selParams.endNorm);
+                const float endNorm = (selParams.slicePlayback == gridlet::SlicePlayback::Thru)
                     ? 1.0f
-                    : std::clamp(selParams.sliceMarkers[static_cast<size_t>(sliceIdx + 1)], 0.0f, 1.0f);
+                    : std::clamp((sliceIdx + 1 >= numSlices)
+                                     ? selParams.endNorm
+                                     : selParams.sliceMarkers[static_cast<size_t>(sliceIdx + 1)],
+                                 startNorm, selParams.endNorm);
                 triggerPad(selPad, note, normVel, 0.0f, startNorm, endNorm);
                 return;
             }
 
-            if (fPolyMode.load(std::memory_order_relaxed)) {
+            if (!sliceMode && fPolyMode.load(std::memory_order_relaxed)) {
                 const int sel = std::clamp(fSelectedPad.load(std::memory_order_relaxed), 0, gridlet::kNumPads - 1);
                 const int root = fPads[static_cast<size_t>(sel)].getParams().rootNote;
                 const float semitoneOffset = static_cast<float>(static_cast<int>(note) - root);
@@ -534,12 +565,12 @@ private:
             const int sel = std::clamp(fSelectedPad.load(std::memory_order_relaxed), 0, gridlet::kNumPads - 1);
             const gridlet::PadParams& selParams = fPads[static_cast<size_t>(sel)].getParams();
             const int numSlices = std::clamp(selParams.numSlices, 1, gridlet::kMaxSlices);
-            if (selParams.mode == gridlet::PlayMode::Slice &&
+            const bool sliceMode = fSliceMode.load(std::memory_order_relaxed);
+            if (sliceMode && selParams.mode == gridlet::PlayMode::Slice &&
                 note >= 36 && static_cast<int>(note) < 36 + numSlices) {
-                // Slice/Gate release follows the slice note even when Poly Keys is off.
                 fPads[static_cast<size_t>(sel)].noteOff(note);
             }
-            if (fPolyMode.load(std::memory_order_relaxed)) {
+            if (!sliceMode && fPolyMode.load(std::memory_order_relaxed)) {
                 fPads[static_cast<size_t>(sel)].noteOff(note);
             } else {
                 for (int i = 0; i < gridlet::kNumPads; ++i) {
@@ -555,6 +586,7 @@ private:
     std::atomic<int> fSelectedPad{0};
     std::atomic<int> fSelectedBank{0};
     std::atomic<bool> fPolyMode{false};
+    std::atomic<bool> fSliceMode{false};
     std::atomic<bool> fAutoplay{true};
     std::atomic<bool> fShowEnvOverlay{true};
     std::atomic<float> fMasterGainDb{0.0f};

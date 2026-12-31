@@ -52,30 +52,32 @@ Trascinali direttamente su un pad (Windows) oppure premi **Load** nella barra de
 ## Guida completa alle funzioni
 
 ### Barra superiore
-- **Poly Keys:** trasforma il pad selezionato in uno strumento cromatico su tutta la tastiera MIDI (nota radice configurabile con **Poly Root** nell'Inspector, default `C3`).
+- **Modalita' principali (mutuamente esclusive):** la UI si adatta dinamicamente alla modalita' attiva:
+  - **`Pads`:** drum rack 4x4, ogni pad ha la sua nota MIDI e il suo sample.
+  - **`Poly Keys`:** il pad selezionato diventa uno strumento cromatico su tutta la tastiera MIDI (nota radice configurabile con **Poly Root** nell'Inspector, default `C3`). Una mini-tastiera in basso alla waveform evidenzia la nota radice; sui pad non viene piu' mostrata una nota fuorviante, ma `ROOT` sul pad sorgente e `POLY` sugli altri.
+  - **`Slice`:** modalita' in stile Ableton Simpler sul pad selezionato, con taglio dentro l'intervallo `S -> E`.
 - **Autoplay:** quando attivo, cliccare su un pad o caricare un nuovo sample fa partire subito l'anteprima audio. Disattivalo se vuoi solo selezionare i pad in silenzio.
-- **Save ZIP:** salva l'intero kit (tutte le impostazioni dei 64 pad + tutti i file sample collegati) in un unico file `.zip` portatile.
-- **Load ZIP:** apre un archivio `.zip` salvato in precedenza e ripristina subito kit e sample.
+- **Save ZIP / Load ZIP:** salva o ripristina l'intero kit (impostazioni dei 64 pad + file sample) in un unico `.zip` portatile.
+- **Clear All:** richiede conferma e svuota tutti i 64 pad (sample, nomi, range e slice).
 - **Master:** regola il volume generale d'uscita in dB (`-48` a `+12 dB`).
 
 ### Area Waveform (in alto)
-- **Rinomina rapida:** **clicca direttamente sul nome del sample/pad** in alto a sinistra (`PAD XX | Nome`), digita il nuovo nome e premi **Invio** (`Esc` per annullare).
-- **Classic / One-Shot / Slice:** tre modalita' mutuamente esclusive.
+- **Rinomina rapida:** **clicca direttamente sul nome del sample/pad** in alto a sinistra (`PAD XX | Nome`), digita il nuovo nome e premi **Invio** (`Esc` per annullare). Se il nome e' troppo lungo viene tagliato con `...` prima dei tasti, senza mai sovrapporli (passa il mouse per il nome completo e durata/frequenza).
+- **Classic / One-Shot** (modalita' *Pads* e *Poly Keys*):
   - *One-Shot* (default): riproduce tutto il tratto `S -> E` modellato dall'**ADSR**, ignorando il rilascio del tasto.
   - *Classic*: segue l'inviluppo **ADSR** finché tieni premuta la nota (con loop e cursori di tutte le voci attive).
-  - *Slice*: modalita' in stile Ableton Simpler descritta sotto.
 - **Loop:** (solo in *Classic*) ripete in ciclo il tratto tra le maniglie `LS` e `LE`.
 - **Rev:** riproduce il sample al contrario.
-- **Slice -> 16:** copia gli slice del pad selezionato sui pad `1..N` del **banco corrente** (`A/B/C/D`) in modalita' *One-Shot*, condividendo lo stesso buffer audio senza duplicarlo.
+- **Detect Pitch:** analizza il sample (o il tratto `S -> E`) del solo pad selezionato, mostra la nota fondamentale rilevata (nota, Hz, centesimi) e chiede se spostare la **MIDI Note** del pad su quella nota.
 - **Norm:** imposta automaticamente il guadagno del pad per portare il picco del sample a `0 dBFS` senza modificare il file originale (ristampa anche la threshold post-gain).
 - **Full:** riporta i punti `Start / End` a `0% - 100%` e resetta lo zoom.
 - **Load / Clear:** carica un nuovo file audio o svuota il pad (puoi anche premere il tasto **`Canc` / `Delete`** sulla tastiera).
 - **Controlli con il mouse sulla waveform:**
   - **Rotella:** zoom orizzontale (`1x` - `64x`) centrato sul cursore.
   - **`Shift` + Rotella** oppure **tasto centrale + trascina:** sposta la vista quando sei zoomato.
-  - **Doppio click:** in *Classic* / *One-Shot* resetta lo zoom a `1x`; in *Slice* aggiunge un marker (o lo rimuove se clicchi su una linea).
-  - **Trascina le maniglie `S` / `E` / `LS` / `LE`:** regola inizio, fine e loop del sample.
-  - **Tasto destro su un marker** in *Slice*: rimuove il marker (il marker `1` a `0.0` resta ancorato).
+  - **Doppio click:** in *Pads* / *Poly Keys* resetta lo zoom a `1x`; in *Slice* aggiunge un marker (o lo rimuove se clicchi su una linea).
+  - **Trascina le maniglie `S` / `E` / `LS` / `LE`:** regola inizio, fine e loop del sample. In *Slice* **`S` ed `E` definiscono l'intervallo su cui viene eseguito lo slicing** (transienti o griglia): trascinarle ricalcola i tagli in tempo reale.
+  - **Tasto destro su un marker** in *Slice*: rimuove il marker (il marker `1` resta ancorato a `S`).
 
 ### Griglia Pad 4x4 (in basso a sinistra)
 - **4 Banchi (`BANK A / B / C / D`):** 64 pad totali (16 per pagina). Di default il Banco A è mappato sulle note MIDI **`C1`–`D#2`** (36–51).
@@ -85,6 +87,7 @@ Trascinali direttamente su un pad (Windows) oppure premi **Load** nella barra de
 - **Pulsante `M` (Mute):** silenzia il pad.
 - **Pulsante `S` (Solo):** ascolta solo i pad in Solo.
 - **Pulsante `CHK-` / `CHOKE1`–`CHOKE8`:** assegna il pad a un gruppo di choke (es. metti Closed Hat e Open Hat entrambi su `CHOKE1` così si interrompono a vicenda; funziona anche tra banchi diversi).
+- **Tab `SETTINGS`:** permette di cambiare **nota di inizio** e **spaziatura (1–12 semitoni)** per ciascun banco `A/B/C/D`, con anteprima della nota finale e pulsante `Reset All Banks` per ripristinare il mapping di default (`C1`, `E2`, `G3`, `A#4`). I valori sono salvati per pad nel kit.
 
 ### Inspector (in basso a destra)
 - **Nome e colore:** campo testo per rinominare il pad e tavolozza dei 10 colori.
@@ -95,23 +98,23 @@ Trascinali direttamente su un pad (Windows) oppure premi **Load** nella barra de
 - **Envelope (ADSR) & Fade:**
   - Spunta **`Show`** per mostrare/nascondere il profilo ADSR in trasparenza sopra la waveform (in *Classic* e *One-Shot*).
   - Controlli *Attack*, *Decay*, *Sustain*, *Release* attivi sia in *Classic* sia in *One-Shot*; dissolvenze non distruttive *Fade In* / *Fade Out* (ms) in *Classic* / *One-Shot*.
-- **Slice** (visibile in modalita' *Slice*):
-  - **Slice By** (mutuamente esclusivo): **`Transient`** | **`Regions`** | **`Manual`**. In tutti i casi la waveform mostra in tempo reale i tagli numerati `1..16`.
+- **Slice** (visibile solo in modalita' *Slice*):
+  - **Slice By** (mutuamente esclusivo): **`Transient`** | **`Regions`** | **`Manual`**. In tutti i casi la waveform mostra in tempo reale i tagli numerati `1..16` **dentro `S -> E`**.
   - *Transient:* **Sensitivity**, numero massimo di slice in potenze di 2 (**`2 | 4 | 8 | 16`**) e linee orizzontali **`+thresh` / `-thresh`** calcolate **post-gain** (`Gain` / `Norm` cambiano la rilevazione e le linee mostrate); refractory minimo di 40 ms.
-  - *Regions:* griglia regolare **`2 | 4 | 8 | 16`**.
+  - *Regions:* griglia regolare **`2 | 4 | 8 | 16`** tra `S` ed `E`.
   - *Manual:* aggiungi/sposta/rimuovi i marker direttamente sulla waveform.
   - **Playback:** `Mono` (nuovo slice chiude la voce precedente), `Poly` (voci sovrapposte), `Thru` (suona fino alla fine del sample).
   - **Mode:** `Trigger` (ignora il note-off) oppure `Gate` (rilascio con ADSR).
   - **Slice Fade In** (default `2.0 ms`) / **Slice Fade Out** (default `5.0 ms`): dissolvenze anti-click dedicate ai bordi dello slice.
-  - **MIDI:** le note `C1`..`D#2` (`36..36+numSlices-1`) suonano direttamente gli slice del pad selezionato anche senza *Poly Keys*.
+  - **MIDI:** le note `C1`..`D#2` (`36..36+numSlices-1`) suonano direttamente gli slice del pad selezionato.
 - **Filter:** filtro multimodale *Off / Low-Pass / High-Pass / Band-Pass* con *Cutoff* e *Resonance*.
 - **Output & Mapping:**
   - *Pan* (`-1` sinistra / `+1` destra) e *Gain* (`-48` / `+12 dB`).
   - *Vel Sens* (`0%` - `100%`): quanto la forza della nota MIDI influenza il volume.
   - *Output Bus:* tutti i pad escono di default su **`Main 1/2 (LR)`**, ma puoi indirizzare ogni pad su un bus stereo separato (`Aux 3/4` fino a `Aux 15/16`).
   - *Choke Group:* `Off` o `CHOKE1`–`CHOKE8`.
-  - *MIDI Note:* nota che attiva il pad in modalità Drum Rack.
-  - *Poly Root:* nota radice (intonazione originale) usata in modalità *Poly Keys*.
+  - *MIDI Note* (solo in *Pads*): nota che attiva il pad nel drum rack.
+  - *Poly Root* (solo in *Poly Keys*): nota radice (intonazione originale) usata per l'intonazione cromatica.
 
 ---
 

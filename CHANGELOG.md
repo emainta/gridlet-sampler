@@ -2,6 +2,24 @@
 
 All notable changes to **Gridlet Sampler** are documented in this file.
 
+## [0.5.0] - 2026-12-31
+
+### Added
+- **Three mutually exclusive main modes** (`Pads | Poly Keys | Slice`) with a dynamic UI: toolbar, waveform hints, pad labels and Inspector sections adapt to the active mode.
+- **Slice range selection:** dragging the existing `S` / `E` handles chooses the sample region before slicing; `Transient` and `Regions` analyze and cut only inside `[S, E]`, anchored at `S`.
+- **Clear All button** in the top bar (with confirmation modal) to clear samples, names, ranges and slices of all 64 pads.
+- **Detect Pitch button:** analyzes the selected pad's sample (within `S -> E`) with a YIN-style fundamental estimator, shows the detected note/Hz/cents and asks whether to move the pad's MIDI note to that note.
+- **SETTINGS tab** in the pad grid: per-bank MIDI start note and semitone spacing (`1..12`), plus `Reset All Banks`.
+- **Long-name truncation** in the waveform header with `...` so names never overlap toolbar buttons; full name and duration/sample rate shown in tooltip.
+
+### Changed
+- Removed the `Slice -> 16` button; the exclusive mode selector replaces the standalone `Poly Keys` toggle.
+- In `Poly Keys` mode pads now show `ROOT` / `POLY` instead of misleading note names, plus a two-octave mini keyboard highlighting the root note.
+- Version bumped to `0.5.0` in `CMakeLists.txt` and `GridletPlugin.cpp`.
+
+### Tests
+- Added headless tests for ranged slicing (`[S, E]` anchoring and bounds), fundamental pitch detection (A3 sine + silence rejection), and JSON round-trip of exclusive main mode & custom bank mappings.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

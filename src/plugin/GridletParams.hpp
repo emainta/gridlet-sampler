@@ -20,7 +20,8 @@ enum GlobalParams : uint32_t {
 
 static constexpr uint32_t kLedParamsBase = kNumGlobalParams;
 static constexpr uint32_t kPlayheadParamsBase = kLedParamsBase + kPadsPerBank;
-static constexpr uint32_t kTotalParams = kPlayheadParamsBase + kVoicesPerPad;
+static constexpr uint32_t kParamSliceMode = kPlayheadParamsBase + kVoicesPerPad; // 0/1, exclusive with kParamPolyMode
+static constexpr uint32_t kTotalParams = kParamSliceMode + 1;
 
 static inline uint32_t bankLedParamIndex(int slotInBank) noexcept {
     return kLedParamsBase + static_cast<uint32_t>(slotInBank);

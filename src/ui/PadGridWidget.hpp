@@ -5,6 +5,7 @@
 #include "Voice.hpp"
 
 #include "imgui.h"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <functional>
@@ -12,15 +13,24 @@
 
 namespace gridlet::ui {
 
+struct PadGridSettings {
+    std::array<int, kNumBanks> startNotes{36, 52, 68, 84};
+    std::array<int, kNumBanks> spacings{1, 1, 1, 1};
+};
+
 struct PadGridCallbacks {
     std::function<void(int bank)> onSelectBank;
     std::function<void(int pad)> onSelectPad;
     std::function<void(int pad, const PadParams& updated)> onPadParamsChanged;
+    std::function<void()> onOpenSettings;
+    std::function<void(int bank, int startNote, int spacing)> onApplyBankMapping;
+    std::function<void()> onApplyAllBankMappings;
 };
 
 class PadGridWidget {
 public:
     int hitTestPad(float screenX, float screenY) const noexcept {
+        if (fLastBank < 0 || fLastBank >= kNumBanks) return -1;
         for (int i = 0; i < kPadsPerBank; ++i) {
             const ImVec4& r = fSlotRects[static_cast<size_t>(i)];
             if (screenX >= r.x && screenX <= r.z && screenY >= r.y && screenY <= r.w) {
@@ -32,20 +42,26 @@ public:
 
     void draw(int selectedBank,
               int selectedPad,
+              MainMode mainMode,
+              int polyRoot,
+              int sliceNumSlices,
+              int sliceSrcPad,
               const std::array<PadParams, kNumPads>& pads,
               const std::array<std::string, kNumPads>& sampleNames,
               const std::array<std::string, kNumPads>& padNames,
               const std::array<float, kPadsPerBank>& bankLeds,
+              const PadGridSettings& settings,
               const PadGridCallbacks& cb,
               const ImVec2& size) {
+        const bool settingsTab = (selectedBank >= kNumBanks);
         fLastBank = selectedBank;
 
         ImGui::BeginChild("##pad_grid_panel", size, true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
-        // Bank / Page tabs (A / B / C / D)
-        static const char* kBankLabels[kNumBanks] = {"BANK A", "BANK B", "BANK C", "BANK D"};
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 2));
-        for (int b = 0; b < kNumBanks; ++b) {
+        // Bank / Page tabs (A / B / C / D) + SETTINGS
+        static const char* kBankLabels[kNumBanks + 1] = {"BANK A", "BANK B", "BANK C", "BANK D", "SETTINGS"};
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, 2));
+        for (int b = 0; b <= kNumBanks; ++b) {
             if (b > 0) ImGui::SameLine(0, 4);
             const bool active = (b == selectedBank);
             if (active) {
@@ -54,13 +70,37 @@ public:
                 ImGui::PushStyleColor(ImGuiCol_Text, ImColor(kColBg).Value);
             }
             if (ImGui::Button(kBankLabels[b])) {
-                if (cb.onSelectBank) cb.onSelectBank(b);
+                if (b == kNumBanks) {
+                    if (cb.onOpenSettings) cb.onOpenSettings();
+                } else if (cb.onSelectBank) {
+                    cb.onSelectBank(b);
+                }
             }
             if (active) ImGui::PopStyleColor(3);
         }
         ImGui::PopStyleVar();
+
+        if (settingsTab) {
+            drawSettings(settings, cb);
+            ImGui::EndChild();
+            return;
+        }
+
         ImGui::SameLine();
         ImGui::TextDisabled("  Pads %d-%d", selectedBank * 16 + 1, selectedBank * 16 + 16);
+
+        if (mainMode == MainMode::PolyKeys) {
+            char rootBuf[16];
+            midiNoteName(polyRoot, rootBuf, sizeof(rootBuf));
+            ImGui::TextColored(ImColor(kColAccent).Value,
+                               "POLY KEYS  -  click a pad to choose the chromatic source (root %s)", rootBuf);
+        } else if (mainMode == MainMode::Slice) {
+            char lastBuf[16];
+            midiNoteName(36 + std::clamp(sliceNumSlices, 1, 16) - 1, lastBuf, sizeof(lastBuf));
+            ImGui::TextColored(ImColor(kColAccent).Value,
+                               "SLICE  -  C1..%s play slices on PAD %02d (S/E sets range)",
+                               lastBuf, sliceSrcPad + 1);
+        }
 
         const float gap = 6.0f;
         const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -129,13 +169,28 @@ public:
                     ImGui::EndPopup();
                 }
 
-                // Pad number & MIDI note
+                // Pad number & context-aware note label
                 char numBuf[16], noteBuf[16];
                 std::snprintf(numBuf, sizeof(numBuf), "%02d", padIdx + 1);
-                midiNoteName(p.midiNote, noteBuf, sizeof(noteBuf));
+                ImU32 noteCol = kColTextDim;
+                if (mainMode == MainMode::PolyKeys) {
+                    std::snprintf(noteBuf, sizeof(noteBuf), "%s", isSelected ? "ROOT" : "POLY");
+                    noteCol = isSelected ? padCol : kColTextDim;
+                } else if (mainMode == MainMode::Slice) {
+                    if (selectedBank == sliceSrcPad / kPadsPerBank && slot < sliceNumSlices) {
+                        midiNoteName(36 + slot, noteBuf, sizeof(noteBuf));
+                        noteCol = getPadColor(p.colorIndex, 0xCC);
+                    } else {
+                        noteBuf[0] = '\0';
+                    }
+                } else {
+                    midiNoteName(p.midiNote, noteBuf, sizeof(noteBuf));
+                }
                 dl->AddText(ImVec2(p0.x + 5.0f, p0.y + 7.0f), isSelected ? padCol : kColTextDim, numBuf);
-                const ImVec2 noteSz = ImGui::CalcTextSize(noteBuf);
-                dl->AddText(ImVec2(p1.x - noteSz.x - 5.0f, p0.y + 7.0f), kColTextDim, noteBuf);
+                if (noteBuf[0]) {
+                    const ImVec2 noteSz = ImGui::CalcTextSize(noteBuf);
+                    dl->AddText(ImVec2(p1.x - noteSz.x - 5.0f, p0.y + 7.0f), noteCol, noteBuf);
+                }
 
                 // Display custom name if set, else sample filename
                 const std::string& cName = padNames[static_cast<size_t>(padIdx)];
@@ -175,7 +230,7 @@ public:
                 }
                 if (p.solo) ImGui::PopStyleColor(2);
 
-                // Renamed choke groups: CHOKE1..CHOKE8 (or CHOKE- when off)
+                // Renamed choke groups: CHOKE1..CHOKE8 (or CHK- when off)
                 char chokeBuf[16];
                 if (p.chokeGroup == 0) std::snprintf(chokeBuf, sizeof(chokeBuf), "CHK-");
                 else std::snprintf(chokeBuf, sizeof(chokeBuf), "CHOKE%d", p.chokeGroup);
@@ -196,6 +251,48 @@ public:
     }
 
 private:
+    static void drawSettings(const PadGridSettings& settings, const PadGridCallbacks& cb) {
+        ImGui::Spacing();
+        ImGui::TextColored(ImColor(kColAccent).Value, "MIDI MAPPING SETTINGS");
+        ImGui::TextDisabled("Set the first note and semitone step for each 16-pad bank.");
+        ImGui::Separator();
+
+        static const char* kBankNames[kNumBanks] = {"BANK A", "BANK B", "BANK C", "BANK D"};
+        for (int b = 0; b < kNumBanks; ++b) {
+            ImGui::PushID(b);
+            ImGui::TextColored(ImColor(kColAccent).Value, "%s", kBankNames[b]);
+            ImGui::SameLine(0, 8);
+            ImGui::SetNextItemWidth(150.0f);
+            int start = settings.startNotes[b];
+            char startFmt[48];
+            char startName[16];
+            midiNoteName(start, startName, sizeof(startName));
+            std::snprintf(startFmt, sizeof(startFmt), "Start: %%d (%s)", startName);
+            if (ImGui::SliderInt("##start", &start, 0, 127, startFmt)) {
+                if (cb.onApplyBankMapping) cb.onApplyBankMapping(b, start, settings.spacings[b]);
+            }
+            ImGui::SameLine(0, 8);
+            ImGui::SetNextItemWidth(110.0f);
+            int step = settings.spacings[b];
+            if (ImGui::SliderInt("##step", &step, 1, 12, "Step: %d st")) {
+                if (cb.onApplyBankMapping) cb.onApplyBankMapping(b, settings.startNotes[b], step);
+            }
+            char lastBuf[16];
+            const int last = std::clamp(start + 15 * step, 0, 127);
+            midiNoteName(last, lastBuf, sizeof(lastBuf));
+            ImGui::SameLine(0, 8);
+            ImGui::TextDisabled("-> %s (%d)", lastBuf, last);
+            ImGui::PopID();
+        }
+
+        ImGui::Spacing();
+        if (ImGui::Button("Reset All Banks")) {
+            if (cb.onApplyAllBankMappings) cb.onApplyAllBankMappings();
+        }
+        ImGui::SameLine(0, 8);
+        ImGui::TextDisabled("Default: C1/E2/G3/A#4, semitone step");
+    }
+
     int fLastBank = 0;
     std::array<ImVec4, kPadsPerBank> fSlotRects{};
 };
