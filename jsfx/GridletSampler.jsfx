@@ -1,0 +1,230 @@
+desc:Gridlet Sampler (JSFX Edition) - Lightweight Sample Player for REAPER
+// License: ISC (zero watermark, zero external dependencies)
+// Author: Gridlet Sampler Contributors
+//
+// How to use in REAPER:
+//   1. Copy this file to your REAPER Effects folder:
+//      Options -> Show REAPER resource path -> Effects/
+//   2. Put WAV files into:
+//      <REAPER resource path>/Data/gridlet_samples/
+//   3. Insert "JS: Gridlet Sampler (JSFX Edition)" on an instrument track.
+
+slider1:/gridlet_samples:none:Sample File (Data/gridlet_samples)
+slider2:1<0,1,1{Classic (ADSR),One-Shot}>Playback Mode
+slider3:0<0,1,1{Off,Reverse}>Reverse
+slider4:0<0,1,1{Poly,Mono}>Voice Mode
+slider5:0<0,1,1{Fixed Note,Poly Keyboard}>Keyboard Mode
+slider6:36<0,127,1>Trigger / Root MIDI Note (36=C1, 60=C3)
+slider7:0<0,99,0.1>Start (%)
+slider8:100<1,100,0.1>End (%)
+slider9:0<-24,24,1>Pitch Coarse (st)
+slider10:0<-100,100,1>Pitch Fine (ct)
+slider11:2<0.5,2000,0.5>Attack (ms)
+slider12:150<1,3000,1>Decay (ms)
+slider13:100<0,100,1>Sustain (%)
+slider14:80<1,3000,1>Release (ms)
+slider15:0<0,2,1{Off,Low-Pass,High-Pass}>Filter Mode
+slider16:18000<20,20000,1>Filter Cutoff (Hz)
+slider17:0<-100,100,1>Pan (%)
+slider18:0<-48,12,0.1>Gain (dB)
+slider19:100<0,100,1>Velocity Sensitivity (%)
+
+in_pin:none
+out_pin:output L
+out_pin:output R
+
+@init
+MAX_VOICES = 8;
+BUF_OFFSET = 1024;
+MAX_FRAMES = 48000 * 15;
+
+// Per-voice state arrays
+v_active = 0;
+v_pos    = 16;
+v_env    = 32;
+v_stage  = 48; // 0=idle, 1=atk, 2=dec, 3=sus, 4=rel, 5=choke
+v_note   = 64;
+v_vel    = 80;
+v_ratio  = 96;
+v_lpL    = 112;
+v_lpR    = 128;
+
+sample_len = 0;
+sample_ch  = 1;
+sample_sr  = srate;
+last_file  = -1;
+
+function load_current_sample() (
+  sample_len = 0;
+  handle = file_open(slider1);
+  handle >= 0 ? (
+    file_riff(handle, nch, sr);
+    nch > 0 && sr > 0 ? (
+      sample_ch = nch;
+      sample_sr = sr;
+      avail = file_avail(handle);
+      frames = min(MAX_FRAMES, floor(avail / nch));
+      frames > 0 ? (
+        file_mem(handle, BUF_OFFSET, frames * nch);
+        sample_len = frames;
+      );
+    );
+    file_close(handle);
+  );
+  i = 0;
+  loop(MAX_VOICES,
+    v_active[i] = 0;
+    v_stage[i] = 0;
+    i += 1;
+  );
+);
+
+@slider
+slider1 != last_file ? (
+  last_file = slider1;
+  load_current_sample();
+);
+
+play_mode  = slider2;
+is_rev     = slider3;
+is_mono    = slider4;
+poly_keys  = slider5;
+root_note  = slider6;
+start_norm = min(slider7, slider8 - 0.5) * 0.01;
+end_norm   = max(slider8, slider7 + 0.5) * 0.01;
+pitch_st   = slider9 + slider10 * 0.01;
+atk_inc    = 1 / max(1, slider11 * 0.001 * srate);
+dec_dec    = 1 / max(1, slider12 * 0.001 * srate);
+sus_lvl    = slider13 * 0.01;
+rel_dec    = 1 / max(1, slider14 * 0.001 * srate);
+choke_dec  = 1 / max(1, 0.004 * srate);
+flt_mode   = slider15;
+flt_coeff  = 1 - exp(-2 * $pi * min(slider16, srate * 0.45) / srate);
+pan_norm   = (slider17 * 0.01 + 1) * 0.25 * $pi;
+pan_l      = cos(pan_norm) * 1.41421356;
+pan_r      = sin(pan_norm) * 1.41421356;
+gain_lin   = 10 ^ (slider18 * 0.05);
+vel_sens   = slider19 * 0.01;
+
+@block
+while (midirecv(offset, msg1, msg2, msg3)) (
+  status = msg1 & 0xF0;
+  note = msg2;
+  vel = msg3;
+  is_on = (status == 0x90 && vel > 0);
+  is_off = (status == 0x80 || (status == 0x90 && vel == 0));
+
+  is_on && sample_len > 1 ? (
+    match = poly_keys ? 1 : (note == root_note);
+    match ? (
+      is_mono ? (
+        k = 0;
+        loop(MAX_VOICES,
+          v_active[k] ? v_stage[k] = 5;
+          k += 1;
+        );
+      );
+      chosen = 0;
+      k = 0;
+      while (k < MAX_VOICES) (
+        !v_active[k] ? (chosen = k; k = MAX_VOICES;) : (k += 1;);
+      );
+      s_frame = start_norm * (sample_len - 1);
+      e_frame = end_norm   * (sample_len - 1);
+      v_active[chosen] = 1;
+      v_pos[chosen]    = is_rev ? e_frame : s_frame;
+      v_env[chosen]    = 0;
+      v_stage[chosen]  = 1;
+      v_note[chosen]   = note;
+      v_vel[chosen]    = (1 - vel_sens) + vel_sens * (vel / 127);
+      semi_off = poly_keys ? (note - root_note) : 0;
+      v_ratio[chosen]  = (sample_sr / srate) * (2 ^ ((pitch_st + semi_off) / 12));
+      v_lpL[chosen]    = 0;
+      v_lpR[chosen]    = 0;
+    );
+  ) : is_off ? (
+    play_mode == 0 ? (
+      k = 0;
+      loop(MAX_VOICES,
+        v_active[k] && v_note[k] == note ? v_stage[k] = 4;
+        k += 1;
+      );
+    );
+  );
+  midisend(offset, msg1, msg2, msg3);
+);
+
+@sample
+outL = 0;
+outR = 0;
+s_frame = start_norm * max(1, sample_len - 1);
+e_frame = end_norm   * max(1, sample_len - 1);
+
+sample_len > 1 ? (
+  i = 0;
+  loop(MAX_VOICES,
+    v_active[i] ? (
+      pos = v_pos[i];
+      idx = floor(pos);
+      frac = pos - idx;
+      idx = max(0, min(sample_len - 2, idx));
+
+      base0 = BUF_OFFSET + idx * sample_ch;
+      base1 = base0 + sample_ch;
+      l0 = base0[0]; l1 = base1[0];
+      r0 = sample_ch >= 2 ? base0[1] : l0;
+      r1 = sample_ch >= 2 ? base1[1] : l1;
+      sL = l0 + (l1 - l0) * frac;
+      sR = r0 + (r1 - r0) * frac;
+
+      flt_mode == 1 ? (
+        v_lpL[i] += flt_coeff * (sL - v_lpL[i]);
+        v_lpR[i] += flt_coeff * (sR - v_lpR[i]);
+        sL = v_lpL[i];
+        sR = v_lpR[i];
+      ) : flt_mode == 2 ? (
+        v_lpL[i] += flt_coeff * (sL - v_lpL[i]);
+        v_lpR[i] += flt_coeff * (sR - v_lpR[i]);
+        sL = sL - v_lpL[i];
+        sR = sR - v_lpR[i];
+      );
+
+      // Envelope
+      st = v_stage[i];
+      env = v_env[i];
+      play_mode == 1 ? (
+        st == 5 ? (
+          env -= choke_dec;
+          env <= 0.0001 ? (env = 0; v_active[i] = 0;);
+        ) : (
+          env = 1;
+        );
+      ) : (
+        st == 1 ? (env += atk_inc; env >= 1 ? (env = 1; v_stage[i] = 2;);)
+        : st == 2 ? (env -= dec_dec; env <= sus_lvl ? (env = sus_lvl; v_stage[i] = 3;);)
+        : st == 3 ? (env = sus_lvl;)
+        : st == 4 ? (env -= rel_dec; env <= 0.0001 ? (env = 0; v_active[i] = 0;);)
+        : st == 5 ? (env -= choke_dec; env <= 0.0001 ? (env = 0; v_active[i] = 0;););
+      );
+      v_env[i] = env;
+
+      amp = env * v_vel[i] * gain_lin;
+      outL += sL * amp * pan_l;
+      outR += sR * amp * pan_r;
+
+      step = v_ratio[i];
+      is_rev ? (
+        pos -= step;
+        pos <= s_frame ? v_active[i] = 0;
+      ) : (
+        pos += step;
+        pos >= e_frame ? v_active[i] = 0;
+      );
+      v_pos[i] = pos;
+    );
+    i += 1;
+  );
+);
+
+spl0 = outL;
+spl1 = outR;

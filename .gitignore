@@ -1,0 +1,39 @@
+# Build directories
+build/
+build-*/
+out/
+bin/
+cmake-build-*/
+
+# Compiled binaries and plugin artifacts
+*.dll
+*.so
+*.dylib
+*.clap
+*.vst3
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.o
+*.a
+*.exe
+
+# IDE and OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+.DS_Store
+Thumbs.db
+
+# Local agent context / working notes
+AGENT_CONTEXT.md
+implementation_plan.md
+
+# Third-party documentation
+third_party/**/*.md
