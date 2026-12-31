@@ -86,6 +86,23 @@ inline std::string serializePad(const PadParams& p, const std::string& path, con
        << ",\"root\":" << p.rootNote
        << ",\"outBus\":" << p.outBus
        << ",\"color\":" << p.colorIndex
+       << ",\"sliceBy\":" << static_cast<int>(p.sliceBy)
+       << ",\"slicePlay\":" << static_cast<int>(p.slicePlayback)
+       << ",\"sliceGate\":" << (p.sliceGateMode ? 1 : 0)
+       << ",\"sliceSens\":" << p.sliceSensitivity
+       << ",\"sliceMax\":" << SliceDetector::clampPowerOfTwo(p.sliceMaxSlices)
+       << ",\"sliceReg\":" << p.sliceRegions
+       << ",\"sliceThr\":" << p.sliceThresholdAmp
+       << ",\"sliceFI\":" << p.sliceFadeInMs
+       << ",\"sliceFO\":" << p.sliceFadeOutMs
+       << ",\"numSlices\":" << p.numSlices
+       << ",\"slices\":[";
+    const int numMarkers = std::clamp(p.numSlices, 1, kMaxSlices);
+    for (int i = 0; i < numMarkers; ++i) {
+        if (i > 0) os << ",";
+        os << p.sliceMarkers[static_cast<size_t>(i)];
+    }
+    os << "]"
        << ",\"name\":\"" << escapeJson(customName) << "\""
        << ",\"path\":\"" << escapeJson(path) << "\""
        << "}";
@@ -95,7 +112,7 @@ inline std::string serializePad(const PadParams& p, const std::string& path, con
 inline std::string serialize(const KitState& state) {
     std::ostringstream os;
     os << std::fixed << std::setprecision(5);
-    os << "{\"version\":2"
+    os << "{\"version\":3"
        << ",\"selectedPad\":" << state.selectedPad
        << ",\"selectedBank\":" << state.selectedBank
        << ",\"polyMode\":" << (state.polyMode ? 1 : 0)
@@ -159,12 +176,35 @@ inline bool findString(const std::string& obj, const char* key, std::string& out
     return false;
 }
 
+inline bool findFloatArray(const std::string& obj, const char* key,
+                           std::array<float, kMaxSlices>& out, int& count) {
+    const std::string needle = std::string("\"") + key + "\":[";
+    const size_t pos = obj.find(needle);
+    if (pos == std::string::npos) return false;
+    size_t idx = pos + needle.size();
+    count = 0;
+    while (idx < obj.size() && count < kMaxSlices) {
+        while (idx < obj.size() && (std::isspace(static_cast<unsigned char>(obj[idx])) || obj[idx] == ',')) ++idx;
+        if (idx >= obj.size() || obj[idx] == ']') break;
+        char* endPtr = nullptr;
+        const double val = std::strtod(obj.c_str() + idx, &endPtr);
+        if (endPtr == obj.c_str() + idx || !std::isfinite(val)) break;
+        out[static_cast<size_t>(count)] = std::clamp(static_cast<float>(val), 0.0f, 1.0f);
+        ++count;
+        idx = static_cast<size_t>(endPtr - obj.c_str());
+    }
+    return count > 0;
+}
+
 } // namespace detail
 
 inline bool deserializePad(const std::string& obj, PadParams& p, std::string& path, std::string& customName) {
     if (obj.empty() || obj.front() != '{') return false;
     double num = 0.0;
-    if (detail::findNumber(obj, "mode", num))      p.mode = (static_cast<int>(num) == 0) ? PlayMode::Classic : PlayMode::OneShot;
+    if (detail::findNumber(obj, "mode", num)) {
+        const int m = static_cast<int>(num);
+        p.mode = (m == 0) ? PlayMode::Classic : ((m == 2) ? PlayMode::Slice : PlayMode::OneShot);
+    }
     if (detail::findNumber(obj, "loop", num))      p.loopEnabled = (num != 0.0);
     if (detail::findNumber(obj, "rev", num))       p.reverse = (num != 0.0);
     if (detail::findNumber(obj, "mute", num))      p.mute = (num != 0.0);
@@ -194,6 +234,21 @@ inline bool deserializePad(const std::string& obj, PadParams& p, std::string& pa
     if (detail::findNumber(obj, "root", num))      p.rootNote = std::clamp(static_cast<int>(num), 0, 127);
     if (detail::findNumber(obj, "outBus", num))    p.outBus = std::clamp(static_cast<int>(num), 0, kNumOutputBuses - 1);
     if (detail::findNumber(obj, "color", num))     p.colorIndex = std::clamp(static_cast<int>(num), 0, 9);
+    if (detail::findNumber(obj, "sliceBy", num))   p.sliceBy = static_cast<SliceBy>(std::clamp(static_cast<int>(num), 0, 2));
+    if (detail::findNumber(obj, "slicePlay", num)) p.slicePlayback = static_cast<SlicePlayback>(std::clamp(static_cast<int>(num), 0, 2));
+    if (detail::findNumber(obj, "sliceGate", num)) p.sliceGateMode = (num != 0.0);
+    if (detail::findNumber(obj, "sliceSens", num)) p.sliceSensitivity = std::clamp(static_cast<float>(num), 0.0f, 1.0f);
+    if (detail::findNumber(obj, "sliceMax", num))  p.sliceMaxSlices = SliceDetector::clampPowerOfTwo(static_cast<int>(num));
+    if (detail::findNumber(obj, "sliceReg", num))  p.sliceRegions = std::clamp(static_cast<int>(num), 2, kMaxSlices);
+    if (detail::findNumber(obj, "sliceThr", num))  p.sliceThresholdAmp = std::clamp(static_cast<float>(num), 0.0f, 1.0f);
+    if (detail::findNumber(obj, "sliceFI", num))   p.sliceFadeInMs = std::clamp(static_cast<float>(num), 0.0f, 100.0f);
+    if (detail::findNumber(obj, "sliceFO", num))   p.sliceFadeOutMs = std::clamp(static_cast<float>(num), 0.0f, 100.0f);
+    if (detail::findNumber(obj, "numSlices", num)) p.numSlices = std::clamp(static_cast<int>(num), 1, kMaxSlices);
+    int markerCount = 0;
+    if (detail::findFloatArray(obj, "slices", p.sliceMarkers, markerCount)) {
+        p.numSlices = std::min(p.numSlices, markerCount);
+        SliceDetector::sanitizeMarkers(p.sliceMarkers, p.numSlices);
+    }
 
     std::string s;
     if (detail::findString(obj, "name", s)) customName = s;

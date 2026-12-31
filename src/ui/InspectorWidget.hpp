@@ -16,6 +16,7 @@ struct InspectorCallbacks {
     std::function<void(const PadParams& updated)> onParamsChanged;
     std::function<void(const std::string& newName)> onNameChanged;
     std::function<void(bool show)> onShowEnvChanged;
+    std::function<void()> onSliceTo16;
 };
 
 class InspectorWidget {
@@ -83,14 +84,17 @@ public:
         // Envelope (ADSR) section with Show Env overlay flag
         ImGui::Spacing();
         const bool isClassic = (p.mode == PlayMode::Classic);
-        sectionLabel(isClassic ? "ENVELOPE (CLASSIC ADSR)" : "ENVELOPE (ONE-SHOT)");
+        const bool isOneShot = (p.mode == PlayMode::OneShot);
+        const bool isSlice = (p.mode == PlayMode::Slice);
+        sectionLabel(isClassic ? "ENVELOPE (CLASSIC ADSR)"
+                               : (isOneShot ? "ENVELOPE (ONE-SHOT ADSR)" : "ENVELOPE (SLICE)"));
         ImGui::SameLine(ImGui::GetContentRegionAvail().x - 78.0f);
         bool showEnv = showEnvOverlay;
         if (ImGui::Checkbox("Show", &showEnv)) {
             if (cb.onShowEnvChanged) cb.onShowEnvChanged(showEnv);
         }
 
-        if (!isClassic) ImGui::BeginDisabled();
+        if (isSlice) ImGui::BeginDisabled();
         float atk = np.attackSec * 1000.0f;
         if (ImGui::SliderFloat("Attack", &atk, 0.5f, 2000.0f, "%.1f ms", ImGuiSliderFlags_Logarithmic)) {
             np.attackSec = atk * 0.001f; dirty = true;
@@ -107,10 +111,112 @@ public:
         if (ImGui::SliderFloat("Release", &rel, 1.0f, 3000.0f, "%.1f ms", ImGuiSliderFlags_Logarithmic)) {
             np.releaseSec = rel * 0.001f; dirty = true;
         }
-        if (!isClassic) ImGui::EndDisabled();
+        if (isSlice) ImGui::EndDisabled();
 
-        dirty |= ImGui::SliderFloat("Fade In", &np.fadeInMs, 0.0f, 250.0f, "%.1f ms");
-        dirty |= ImGui::SliderFloat("Fade Out", &np.fadeOutMs, 0.0f, 250.0f, "%.1f ms");
+        if (!isSlice) {
+            dirty |= ImGui::SliderFloat("Fade In", &np.fadeInMs, 0.0f, 250.0f, "%.1f ms");
+            dirty |= ImGui::SliderFloat("Fade Out", &np.fadeOutMs, 0.0f, 250.0f, "%.1f ms");
+        }
+
+        // Slice section (mutually exclusive Slice By strategies)
+        if (isSlice) {
+            ImGui::Spacing();
+            sectionLabel("SLICE");
+
+            auto radioBtn = [&](const char* label, bool active) -> bool {
+                return toggleButton(label, active, accent);
+            };
+
+            ImGui::TextUnformatted("Slice By:");
+            ImGui::SameLine(0, 8);
+            if (radioBtn("Transient", p.sliceBy == SliceBy::Transient)) {
+                np.sliceBy = SliceBy::Transient;
+                dirty = true;
+            }
+            ImGui::SameLine(0, 3);
+            if (radioBtn("Regions", p.sliceBy == SliceBy::Regions)) {
+                np.sliceBy = SliceBy::Regions;
+                dirty = true;
+            }
+            ImGui::SameLine(0, 3);
+            if (radioBtn("Manual", p.sliceBy == SliceBy::Manual)) {
+                np.sliceBy = SliceBy::Manual;
+                dirty = true;
+            }
+
+            if (p.sliceBy == SliceBy::Transient) {
+                dirty |= ImGui::SliderFloat("Sensitivity", &np.sliceSensitivity, 0.0f, 1.0f, "%.2f");
+                ImGui::TextUnformatted("Slices (post-gain):");
+                ImGui::SameLine(0, 6);
+                static constexpr int kPow2[4] = {2, 4, 8, 16};
+                for (int i = 0; i < 4; ++i) {
+                    char b[8];
+                    std::snprintf(b, sizeof(b), "%d", kPow2[i]);
+                    if (i > 0) ImGui::SameLine(0, 3);
+                    if (radioBtn(b, np.sliceMaxSlices == kPow2[i])) {
+                        np.sliceMaxSlices = kPow2[i];
+                        dirty = true;
+                    }
+                }
+                ImGui::TextDisabled("Threshold shown on waveform (+thresh / -thresh)");
+            } else if (p.sliceBy == SliceBy::Regions) {
+                ImGui::TextUnformatted("Grid:");
+                ImGui::SameLine(0, 6);
+                static constexpr int kPow2[4] = {2, 4, 8, 16};
+                for (int i = 0; i < 4; ++i) {
+                    char b[8];
+                    std::snprintf(b, sizeof(b), "%d", kPow2[i]);
+                    if (i > 0) ImGui::SameLine(0, 3);
+                    if (radioBtn(b, np.sliceRegions == kPow2[i])) {
+                        np.sliceRegions = kPow2[i];
+                        dirty = true;
+                    }
+                }
+            } else {
+                ImGui::TextDisabled("Double-click waveform to add/remove markers");
+            }
+
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Playback:");
+            ImGui::SameLine(0, 8);
+            if (radioBtn("Mono", p.slicePlayback == SlicePlayback::Mono)) {
+                np.slicePlayback = SlicePlayback::Mono;
+                dirty = true;
+            }
+            ImGui::SameLine(0, 3);
+            if (radioBtn("Poly", p.slicePlayback == SlicePlayback::Poly)) {
+                np.slicePlayback = SlicePlayback::Poly;
+                dirty = true;
+            }
+            ImGui::SameLine(0, 3);
+            if (radioBtn("Thru", p.slicePlayback == SlicePlayback::Thru)) {
+                np.slicePlayback = SlicePlayback::Thru;
+                dirty = true;
+            }
+
+            ImGui::TextUnformatted("Mode:");
+            ImGui::SameLine(0, 8);
+            if (radioBtn("Trigger", !p.sliceGateMode)) {
+                np.sliceGateMode = false;
+                dirty = true;
+            }
+            ImGui::SameLine(0, 3);
+            if (radioBtn("Gate", p.sliceGateMode)) {
+                np.sliceGateMode = true;
+                dirty = true;
+            }
+
+            dirty |= ImGui::SliderFloat("Slice Fade In", &np.sliceFadeInMs, 0.0f, 100.0f, "%.1f ms");
+            dirty |= ImGui::SliderFloat("Slice Fade Out", &np.sliceFadeOutMs, 0.0f, 100.0f, "%.1f ms");
+
+            char sliceLastBuf[16];
+            midiNoteName(36 + std::clamp(np.numSlices, 1, kMaxSlices) - 1, sliceLastBuf, sizeof(sliceLastBuf));
+            ImGui::TextDisabled("Cuts: %d   (MIDI C1..%s)", np.numSlices, sliceLastBuf);
+            if (ImGui::Button("Slice -> 16", ImVec2(-1, 0))) {
+                if (cb.onSliceTo16) cb.onSliceTo16();
+            }
+            ImGui::TextDisabled("Populates pads 1..%d of current bank", np.numSlices);
+        }
 
         // Filter section
         ImGui::Spacing();
@@ -170,6 +276,17 @@ public:
 private:
     static void sectionLabel(const char* label) {
         ImGui::TextColored(ImColor(kColTextDim).Value, "%s", label);
+    }
+
+    static bool toggleButton(const char* label, bool active, ImU32 accent) {
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImColor(accent).Value);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImColor(accent).Value);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImColor(kColBg).Value);
+        }
+        const bool clicked = ImGui::Button(label);
+        if (active) ImGui::PopStyleColor(3);
+        return clicked;
     }
 
     int fLastPadIndex = -1;

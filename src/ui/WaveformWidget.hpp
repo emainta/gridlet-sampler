@@ -3,6 +3,7 @@
 #include "GridletTheme.hpp"
 #include "PadEngine.hpp"
 #include "SampleData.hpp"
+#include "SliceDetector.hpp"
 #include "Voice.hpp"
 
 #include "imgui.h"
@@ -22,8 +23,7 @@ struct WaveformCallbacks {
     std::function<void()> onLoadClick;
     std::function<void()> onClearClick;
     std::function<void()> onNormalizeClick;
-    std::function<void(int numSlices)> onSliceGrid;
-    std::function<void(float sensitivity, int maxSlices)> onSliceTransients;
+    std::function<void()> onSliceTo16;
 };
 
 class WaveformWidget {
@@ -48,11 +48,16 @@ public:
         const ImU32 accentBg = getPadColor(params.colorIndex, 0x26);
         const ImU32 envFill = getPadColor(params.colorIndex, 0x22);
         const ImU32 envStroke = getPadColor(params.colorIndex, 0xCC);
+        const bool isClassic = (params.mode == PlayMode::Classic);
+        const bool isOneShot = (params.mode == PlayMode::OneShot);
+        const bool isSlice = (params.mode == PlayMode::Slice);
 
         // Header toolbar with clickable inline rename on pad/sample name
         if (fLastPadIndex != padIndex) {
             fLastPadIndex = padIndex;
             fEditingName = false;
+            fDragHandle = DragHandle::None;
+            fDragSliceMarker = -1;
         }
         std::string titleName = !customName.empty()
                                     ? customName
@@ -111,7 +116,7 @@ public:
         }
 
         // Right-aligned toolbar controls
-        const float toolbarW = 505.0f;
+        const float toolbarW = 575.0f;
         const float availRight = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - toolbarW;
         if (availRight > ImGui::GetCursorPosX() + 8.0f) {
             ImGui::SameLine(availRight);
@@ -119,14 +124,19 @@ public:
             ImGui::SameLine();
         }
 
-        const bool isClassic = (params.mode == PlayMode::Classic);
+        // 3-way mutually exclusive Play Mode toggle
         if (toggleButton("Classic", isClassic, accent)) {
             PadParams np = params; np.mode = PlayMode::Classic;
             if (cb.onParamsChanged) cb.onParamsChanged(np);
         }
         ImGui::SameLine(0, 2);
-        if (toggleButton("One-Shot", !isClassic, accent)) {
+        if (toggleButton("One-Shot", isOneShot, accent)) {
             PadParams np = params; np.mode = PlayMode::OneShot;
+            if (cb.onParamsChanged) cb.onParamsChanged(np);
+        }
+        ImGui::SameLine(0, 2);
+        if (toggleButton("Slice", isSlice, accent)) {
+            PadParams np = params; np.mode = PlayMode::Slice;
             if (cb.onParamsChanged) cb.onParamsChanged(np);
         }
         ImGui::SameLine(0, 5);
@@ -143,40 +153,13 @@ public:
             PadParams np = params; np.reverse = !np.reverse;
             if (cb.onParamsChanged) cb.onParamsChanged(np);
         }
-        ImGui::SameLine(0, 6);
+        ImGui::SameLine(0, 5);
 
-        // Auto-Slice popover button (Ableton-style)
         if (!preview || !preview->isValid()) ImGui::BeginDisabled();
-        if (ImGui::Button("Slice")) {
-            ImGui::OpenPopup("##autoslice_popup");
+        if (ImGui::Button("Slice -> 16")) {
+            if (cb.onSliceTo16) cb.onSliceTo16();
         }
-        if (ImGui::BeginPopup("##autoslice_popup")) {
-            ImGui::TextDisabled("AUTO-SLICE (from active pad)");
-            ImGui::Separator();
-            ImGui::TextUnformatted("Grid Divisions:");
-            static constexpr int kGrids[5] = {2, 4, 8, 16, 32};
-            for (int g = 0; g < 5; ++g) {
-                char gb[16];
-                std::snprintf(gb, sizeof(gb), "%d", kGrids[g]);
-                if (g > 0) ImGui::SameLine(0, 4);
-                if (ImGui::Button(gb, ImVec2(34, 0))) {
-                    if (cb.onSliceGrid) cb.onSliceGrid(kGrids[g]);
-                    ImGui::CloseCurrentPopup();
-                }
-            }
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::TextUnformatted("Transients:");
-            ImGui::SetNextItemWidth(160.0f);
-            ImGui::SliderFloat("Sensitivity", &fSliceSensitivity, 0.05f, 1.0f, "%.2f");
-            ImGui::SetNextItemWidth(160.0f);
-            ImGui::SliderInt("Max Slices", &fSliceMax, 2, 32);
-            if (ImGui::Button("Slice by Transients", ImVec2(160, 0))) {
-                if (cb.onSliceTransients) cb.onSliceTransients(fSliceSensitivity, fSliceMax);
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndPopup();
-        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copy slices to pads 1..N of the selected bank");
         ImGui::SameLine(0, 3);
 
         if (ImGui::Button("Norm")) {
@@ -228,6 +211,7 @@ public:
                                p0.y + (canvasSize.y - ts.y) * 0.5f),
                         kColTextDim, hint);
             fDragHandle = DragHandle::None;
+            fDragSliceMarker = -1;
             ImGui::EndChild();
             return;
         }
@@ -250,8 +234,8 @@ public:
                 fScroll = std::clamp(anchorNorm - mouseFrac * viewSpanNew, 0.0f, std::max(0.0f, 1.0f - viewSpanNew));
             }
         }
-        // Double click resets zoom
-        if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        // Double click resets zoom (non-Slice modes)
+        if (hovered && !isSlice && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             resetView();
         }
         // Middle mouse drag to pan
@@ -275,8 +259,10 @@ public:
 
         const float startX = normToX(params.startNorm);
         const float endX   = normToX(params.endNorm);
-        if (startX > p0.x) dl->AddRectFilled(p0, ImVec2(std::min(startX, p1.x), p1.y), IM_COL32(0, 0, 0, 0x88));
-        if (endX < p1.x)   dl->AddRectFilled(ImVec2(std::max(endX, p0.x), p0.y), p1, IM_COL32(0, 0, 0, 0x88));
+        if (!isSlice) {
+            if (startX > p0.x) dl->AddRectFilled(p0, ImVec2(std::min(startX, p1.x), p1.y), IM_COL32(0, 0, 0, 0x88));
+            if (endX < p1.x)   dl->AddRectFilled(ImVec2(std::max(endX, p0.x), p0.y), p1, IM_COL32(0, 0, 0, 0x88));
+        }
 
         const float loopSX = normToX(params.loopStartNorm);
         const float loopEX = normToX(params.loopEndNorm);
@@ -284,7 +270,10 @@ public:
             dl->AddRectFilled(ImVec2(loopSX, p0.y), ImVec2(loopEX, p1.y), accentBg);
         }
 
-        // Draw waveform peaks across visible zoomed region
+        // Draw waveform peaks across visible zoomed region.
+        // Post-gain scaling matches SliceDetector's post-gain analysis so threshold
+        // lines and visible peaks represent exactly the same signal.
+        const float gainLinear = std::pow(10.0f, std::clamp(params.gainDb, -48.0f, 12.0f) / 20.0f);
         const size_t numBins = preview->peaks.size();
         const float halfH = canvasSize.y * 0.44f;
         const int drawW = static_cast<int>(canvasSize.x);
@@ -293,17 +282,17 @@ public:
             if (normX < 0.0f || normX > 1.0f) continue;
             const size_t idx = std::min(numBins - 1, static_cast<size_t>(normX * static_cast<float>(numBins - 1)));
             const PeakPoint& pk = preview->peaks[idx];
-            const bool inside = (normX >= params.startNorm && normX <= params.endNorm);
+            const bool inside = isSlice || (normX >= params.startNorm && normX <= params.endNorm);
             const ImU32 col = inside ? accent : kColMuted;
-            const float yTop = midY - pk.maxVal * halfH;
-            const float yBot = midY - pk.minVal * halfH;
+            const float yTop = midY - std::clamp(pk.maxVal * gainLinear, -1.0f, 1.0f) * halfH;
+            const float yBot = midY - std::clamp(pk.minVal * gainLinear, -1.0f, 1.0f) * halfH;
             dl->AddLine(ImVec2(p0.x + static_cast<float>(x), yTop),
                         ImVec2(p0.x + static_cast<float>(x), std::max(yTop + 1.0f, yBot)),
                         col, 1.0f);
         }
 
-        // Transparent ADSR envelope overlay (Classic mode when Show Env flag is ON)
-        if (isClassic && showEnvOverlay && endX > startX + 8.0f) {
+        // Transparent ADSR envelope overlay (Classic and One-Shot when Show is ON)
+        if ((isClassic || isOneShot) && showEnvOverlay && endX > startX + 8.0f) {
             const float dur = std::max(0.01f, preview->getDurationSeconds() * std::max(0.01f, params.endNorm - params.startNorm));
             const float rx0 = startX;
             const float rx1 = endX;
@@ -332,6 +321,33 @@ public:
             dl->AddPolyline(pts, 5, envStroke, 0, 1.75f);
         }
 
+        // Slice mode: post-gain threshold lines + live numbered cut lines 1..16
+        constexpr float kHitPx = 7.0f;
+        std::array<float, kMaxSlices> cutX{};
+        const int numSlices = std::clamp(params.numSlices, 1, kMaxSlices);
+        if (isSlice) {
+            if (params.sliceBy == SliceBy::Transient && params.sliceThresholdAmp > 0.0f) {
+                const float thr = std::clamp(params.sliceThresholdAmp, 0.0f, 1.0f) * halfH;
+                const ImU32 thrCol = getPadColor(params.colorIndex, 0xBB);
+                dl->AddLine(ImVec2(p0.x, midY - thr), ImVec2(p1.x, midY - thr), thrCol, 1.0f);
+                dl->AddLine(ImVec2(p0.x, midY + thr), ImVec2(p1.x, midY + thr), thrCol, 1.0f);
+                dl->AddText(ImVec2(p1.x - 62.0f, midY - thr - 12.0f), thrCol, "+thresh");
+                dl->AddText(ImVec2(p1.x - 62.0f, midY + thr + 2.0f), thrCol, "-thresh");
+            }
+
+            for (int i = 0; i < numSlices; ++i) {
+                cutX[static_cast<size_t>(i)] = normToX(params.sliceMarkers[static_cast<size_t>(i)]);
+                const float cx = cutX[static_cast<size_t>(i)];
+                if (cx < p0.x - 2.0f || cx > p1.x + 2.0f) continue;
+                const bool hot = (fDragSliceMarker == i) || (hovered && std::abs(mouseX - cx) <= kHitPx);
+                const ImU32 cutCol = hot ? accent : IM_COL32(0xE6, 0xEA, 0xF2, 0x7A);
+                dl->AddLine(ImVec2(cx, p0.y), ImVec2(cx, p1.y), cutCol, hot ? 2.0f : 1.0f);
+                char lbl[4];
+                std::snprintf(lbl, sizeof(lbl), "%d", i + 1);
+                dl->AddText(ImVec2(cx + 3.0f, p0.y + 2.0f), hot ? accent : IM_COL32(0xE6, 0xEA, 0xF2, 0xCC), lbl);
+            }
+        }
+
         // Draw ALL active voice playhead cursors (multi-cursor in Classic / Poly mode!)
         for (int v = 0; v < kVoicesPerPad; ++v) {
             const float ph = playheads[static_cast<size_t>(v)];
@@ -343,67 +359,144 @@ public:
             }
         }
 
-        // Draggable handles: Start, End, LoopStart, LoopEnd
         const float mouseNorm = xToNorm(mouseX);
-        constexpr float kHitPx = 7.0f;
 
-        if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            const float dStart = std::abs(mouseX - startX);
-            const float dEnd   = std::abs(mouseX - endX);
-            const float dLoopS = (isClassic && params.loopEnabled) ? std::abs(mouseX - loopSX) : 1e9f;
-            const float dLoopE = (isClassic && params.loopEnabled) ? std::abs(mouseX - loopEX) : 1e9f;
-            const float minD = std::min({dStart, dEnd, dLoopS, dLoopE});
-            if (minD <= kHitPx) {
-                if (minD == dStart)      fDragHandle = DragHandle::Start;
-                else if (minD == dEnd)   fDragHandle = DragHandle::End;
-                else if (minD == dLoopS) fDragHandle = DragHandle::LoopStart;
-                else                     fDragHandle = DragHandle::LoopEnd;
-            }
-        }
-
-        if (fDragHandle != DragHandle::None) {
-            if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                PadParams np = params;
-                switch (fDragHandle) {
-                case DragHandle::Start:
-                    np.startNorm = std::min(mouseNorm, std::max(0.0f, params.endNorm - 0.002f));
-                    break;
-                case DragHandle::End:
-                    np.endNorm = std::max(mouseNorm, std::min(1.0f, params.startNorm + 0.002f));
-                    break;
-                case DragHandle::LoopStart:
-                    np.loopStartNorm = std::min(mouseNorm, std::max(0.0f, params.loopEndNorm - 0.002f));
-                    break;
-                case DragHandle::LoopEnd:
-                    np.loopEndNorm = std::max(mouseNorm, std::min(1.0f, params.loopStartNorm + 0.002f));
-                    break;
-                default:
-                    break;
+        if (isSlice) {
+            // Marker interaction: drag, double-click add/remove, right-click remove.
+            auto nearestMarker = [&](float x) -> int {
+                int best = -1;
+                float bestD = kHitPx;
+                for (int i = 0; i < numSlices; ++i) {
+                    const float d = std::abs(x - cutX[static_cast<size_t>(i)]);
+                    if (d <= bestD) {
+                        best = i;
+                        bestD = d;
+                    }
                 }
-                if (cb.onParamsChanged) cb.onParamsChanged(np);
-            } else {
-                fDragHandle = DragHandle::None;
-            }
-        }
+                return best;
+            };
 
-        drawHandle(dl, startX, p0.y, p1.y, kColText, "S", true);
-        drawHandle(dl, endX,   p0.y, p1.y, kColText, "E", false);
-        if (isClassic && params.loopEnabled) {
-            drawHandle(dl, loopSX, p0.y, p1.y, accent, "LS", true, 18.0f);
-            drawHandle(dl, loopEX, p0.y, p1.y, accent, "LE", false, 18.0f);
+            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                fDragSliceMarker = nearestMarker(mouseX);
+                if (fDragSliceMarker == 0) fDragSliceMarker = -1; // marker 1 anchored at 0.0
+            }
+
+            if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                PadParams np = params;
+                const int hit = nearestMarker(mouseX);
+                if (hit > 0) {
+                    // Remove marker (switches to Manual)
+                    for (int i = hit; i < np.numSlices - 1; ++i) {
+                        np.sliceMarkers[static_cast<size_t>(i)] = np.sliceMarkers[static_cast<size_t>(i + 1)];
+                    }
+                    --np.numSlices;
+                    np.sliceBy = SliceBy::Manual;
+                    SliceDetector::sanitizeMarkers(np.sliceMarkers, np.numSlices);
+                    if (cb.onParamsChanged) cb.onParamsChanged(np);
+                    fDragSliceMarker = -1;
+                } else if (np.numSlices < kMaxSlices && mouseNorm > 0.002f) {
+                    // Insert marker (switches to Manual)
+                    np.sliceMarkers[static_cast<size_t>(np.numSlices)] = mouseNorm;
+                    ++np.numSlices;
+                    np.sliceBy = SliceBy::Manual;
+                    SliceDetector::sanitizeMarkers(np.sliceMarkers, np.numSlices);
+                    if (cb.onParamsChanged) cb.onParamsChanged(np);
+                }
+            }
+
+            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                const int hit = nearestMarker(mouseX);
+                if (hit > 0) {
+                    PadParams np = params;
+                    for (int i = hit; i < np.numSlices - 1; ++i) {
+                        np.sliceMarkers[static_cast<size_t>(i)] = np.sliceMarkers[static_cast<size_t>(i + 1)];
+                    }
+                    --np.numSlices;
+                    np.sliceBy = SliceBy::Manual;
+                    SliceDetector::sanitizeMarkers(np.sliceMarkers, np.numSlices);
+                    if (cb.onParamsChanged) cb.onParamsChanged(np);
+                }
+            }
+
+            if (fDragSliceMarker > 0 && fDragSliceMarker < np_count(params)) {
+                if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                    PadParams np = params;
+                    const int idx = fDragSliceMarker;
+                    const float lo = np.sliceMarkers[static_cast<size_t>(idx - 1)] + 0.002f;
+                    const float hi = (idx + 1 < np.numSlices)
+                        ? np.sliceMarkers[static_cast<size_t>(idx + 1)] - 0.002f
+                        : 0.998f;
+                    np.sliceMarkers[static_cast<size_t>(idx)] = std::clamp(mouseNorm, lo, std::max(lo, hi));
+                    np.sliceBy = SliceBy::Manual;
+                    if (cb.onParamsChanged) cb.onParamsChanged(np);
+                } else {
+                    fDragSliceMarker = -1;
+                }
+            }
+        } else {
+            // Draggable handles: Start, End, LoopStart, LoopEnd
+            if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                const float dStart = std::abs(mouseX - startX);
+                const float dEnd   = std::abs(mouseX - endX);
+                const float dLoopS = (isClassic && params.loopEnabled) ? std::abs(mouseX - loopSX) : 1e9f;
+                const float dLoopE = (isClassic && params.loopEnabled) ? std::abs(mouseX - loopEX) : 1e9f;
+                const float minD = std::min({dStart, dEnd, dLoopS, dLoopE});
+                if (minD <= kHitPx) {
+                    if (minD == dStart)      fDragHandle = DragHandle::Start;
+                    else if (minD == dEnd)   fDragHandle = DragHandle::End;
+                    else if (minD == dLoopS) fDragHandle = DragHandle::LoopStart;
+                    else                     fDragHandle = DragHandle::LoopEnd;
+                }
+            }
+
+            if (fDragHandle != DragHandle::None) {
+                if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                    PadParams np = params;
+                    switch (fDragHandle) {
+                    case DragHandle::Start:
+                        np.startNorm = std::min(mouseNorm, std::max(0.0f, params.endNorm - 0.002f));
+                        break;
+                    case DragHandle::End:
+                        np.endNorm = std::max(mouseNorm, std::min(1.0f, params.startNorm + 0.002f));
+                        break;
+                    case DragHandle::LoopStart:
+                        np.loopStartNorm = std::min(mouseNorm, std::max(0.0f, params.loopEndNorm - 0.002f));
+                        break;
+                    case DragHandle::LoopEnd:
+                        np.loopEndNorm = std::max(mouseNorm, std::min(1.0f, params.loopStartNorm + 0.002f));
+                        break;
+                    default:
+                        break;
+                    }
+                    if (cb.onParamsChanged) cb.onParamsChanged(np);
+                } else {
+                    fDragHandle = DragHandle::None;
+                }
+            }
+
+            drawHandle(dl, startX, p0.y, p1.y, kColText, "S", true);
+            drawHandle(dl, endX,   p0.y, p1.y, kColText, "E", false);
+            if (isClassic && params.loopEnabled) {
+                drawHandle(dl, loopSX, p0.y, p1.y, accent, "LS", true, 18.0f);
+                drawHandle(dl, loopEX, p0.y, p1.y, accent, "LE", false, 18.0f);
+            }
         }
 
         dl->PopClipRect();
 
-        if (hovered && fDragHandle == DragHandle::None) {
-            const float dMin = std::min({
-                std::abs(mouseX - startX),
-                std::abs(mouseX - endX),
-                (isClassic && params.loopEnabled) ? std::abs(mouseX - loopSX) : 1e9f,
-                (isClassic && params.loopEnabled) ? std::abs(mouseX - loopEX) : 1e9f
-            });
-            if (dMin <= kHitPx) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-        } else if (fDragHandle != DragHandle::None) {
+        if (!isSlice) {
+            if (hovered && fDragHandle == DragHandle::None) {
+                const float dMin = std::min({
+                    std::abs(mouseX - startX),
+                    std::abs(mouseX - endX),
+                    (isClassic && params.loopEnabled) ? std::abs(mouseX - loopSX) : 1e9f,
+                    (isClassic && params.loopEnabled) ? std::abs(mouseX - loopEX) : 1e9f
+                });
+                if (dMin <= kHitPx) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            } else if (fDragHandle != DragHandle::None) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            }
+        } else if (hovered && (fDragSliceMarker > 0 || nearest(mouseX, cutX.data(), numSlices, kHitPx) > 0)) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
         }
 
@@ -421,14 +514,27 @@ public:
 private:
     enum class DragHandle { None, Start, End, LoopStart, LoopEnd };
     DragHandle fDragHandle = DragHandle::None;
+    int fDragSliceMarker = -1;
     float fZoom = 1.0f;
     float fScroll = 0.0f;
-    float fSliceSensitivity = 0.5f;
-    int fSliceMax = 16;
     int fLastPadIndex = -1;
     bool fEditingName = false;
     bool fFocusNameNext = false;
     char fRenameBuf[64]{};
+
+    static int np_count(const PadParams& p) noexcept {
+        return std::clamp(p.numSlices, 1, kMaxSlices);
+    }
+
+    static int nearest(float x, const float* xs, int count, float maxDist) noexcept {
+        int best = -1;
+        float bestD = maxDist;
+        for (int i = 0; i < count; ++i) {
+            const float d = std::abs(x - xs[i]);
+            if (d <= bestD) { best = i; bestD = d; }
+        }
+        return best;
+    }
 
     static bool toggleButton(const char* label, bool active, ImU32 accent) {
         if (active) {

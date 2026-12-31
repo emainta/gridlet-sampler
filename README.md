@@ -60,22 +60,22 @@ Trascinali direttamente su un pad (Windows) oppure premi **Load** nella barra de
 
 ### Area Waveform (in alto)
 - **Rinomina rapida:** **clicca direttamente sul nome del sample/pad** in alto a sinistra (`PAD XX | Nome`), digita il nuovo nome e premi **Invio** (`Esc` per annullare).
-- **Classic / One-Shot:**
-  - *One-Shot* (default): riproduce sempre tutto il tratto `S -> E` ignorando il rilascio del tasto.
-  - *Classic*: segue l'inviluppo **ADSR** finché tieni premuta la nota e mostra i **cursori di tutte le voci attive** contemporaneamente.
+- **Classic / One-Shot / Slice:** tre modalita' mutuamente esclusive.
+  - *One-Shot* (default): riproduce tutto il tratto `S -> E` modellato dall'**ADSR**, ignorando il rilascio del tasto.
+  - *Classic*: segue l'inviluppo **ADSR** finché tieni premuta la nota (con loop e cursori di tutte le voci attive).
+  - *Slice*: modalita' in stile Ableton Simpler descritta sotto.
 - **Loop:** (solo in *Classic*) ripete in ciclo il tratto tra le maniglie `LS` e `LE`.
 - **Rev:** riproduce il sample al contrario.
-- **Slice (Auto-Slice):** taglia automaticamente il sample del pad attivo in più pad consecutivi (anche tra bank diversi):
-  - *Grid Divisions:* `2`, `4`, `8`, `16`, `32` fette uguali.
-  - *Transients:* rileva gli attacchi ritmici regolando **Sensitivity** e **Max Slices**.
-- **Norm:** imposta automaticamente il guadagno del pad per portare il picco del sample a `0 dBFS` senza modificare il file originale.
+- **Slice -> 16:** copia gli slice del pad selezionato sui pad `1..N` del **banco corrente** (`A/B/C/D`) in modalita' *One-Shot*, condividendo lo stesso buffer audio senza duplicarlo.
+- **Norm:** imposta automaticamente il guadagno del pad per portare il picco del sample a `0 dBFS` senza modificare il file originale (ristampa anche la threshold post-gain).
 - **Full:** riporta i punti `Start / End` a `0% - 100%` e resetta lo zoom.
 - **Load / Clear:** carica un nuovo file audio o svuota il pad (puoi anche premere il tasto **`Canc` / `Delete`** sulla tastiera).
 - **Controlli con il mouse sulla waveform:**
   - **Rotella:** zoom orizzontale (`1x` - `64x`) centrato sul cursore.
   - **`Shift` + Rotella** oppure **tasto centrale + trascina:** sposta la vista quando sei zoomato.
-  - **Doppio click:** resetta lo zoom a `1x`.
+  - **Doppio click:** in *Classic* / *One-Shot* resetta lo zoom a `1x`; in *Slice* aggiunge un marker (o lo rimuove se clicchi su una linea).
   - **Trascina le maniglie `S` / `E` / `LS` / `LE`:** regola inizio, fine e loop del sample.
+  - **Tasto destro su un marker** in *Slice*: rimuove il marker (il marker `1` a `0.0` resta ancorato).
 
 ### Griglia Pad 4x4 (in basso a sinistra)
 - **4 Banchi (`BANK A / B / C / D`):** 64 pad totali (16 per pagina). Di default il Banco A è mappato sulle note MIDI **`C1`–`D#2`** (36–51).
@@ -93,8 +93,17 @@ Trascinali direttamente su un pad (Windows) oppure premi **Load** nella barra de
   - *Mono:* una nuova nota sul pad taglia la voce precedente dello stesso pad.
   - *Pitch Tracks Key:* abilita/disabilita il cambio di intonazione in modalità *Poly Keys*.
 - **Envelope (ADSR) & Fade:**
-  - Spunta **`Show`** per mostrare/nascondere il profilo ADSR in trasparenza sopra la waveform (in modalità *Classic*).
-  - Controlli *Attack*, *Decay*, *Sustain*, *Release* e dissolvenze non distruttive *Fade In* / *Fade Out* (ms).
+  - Spunta **`Show`** per mostrare/nascondere il profilo ADSR in trasparenza sopra la waveform (in *Classic* e *One-Shot*).
+  - Controlli *Attack*, *Decay*, *Sustain*, *Release* attivi sia in *Classic* sia in *One-Shot*; dissolvenze non distruttive *Fade In* / *Fade Out* (ms) in *Classic* / *One-Shot*.
+- **Slice** (visibile in modalita' *Slice*):
+  - **Slice By** (mutuamente esclusivo): **`Transient`** | **`Regions`** | **`Manual`**. In tutti i casi la waveform mostra in tempo reale i tagli numerati `1..16`.
+  - *Transient:* **Sensitivity**, numero massimo di slice in potenze di 2 (**`2 | 4 | 8 | 16`**) e linee orizzontali **`+thresh` / `-thresh`** calcolate **post-gain** (`Gain` / `Norm` cambiano la rilevazione e le linee mostrate); refractory minimo di 40 ms.
+  - *Regions:* griglia regolare **`2 | 4 | 8 | 16`**.
+  - *Manual:* aggiungi/sposta/rimuovi i marker direttamente sulla waveform.
+  - **Playback:** `Mono` (nuovo slice chiude la voce precedente), `Poly` (voci sovrapposte), `Thru` (suona fino alla fine del sample).
+  - **Mode:** `Trigger` (ignora il note-off) oppure `Gate` (rilascio con ADSR).
+  - **Slice Fade In** (default `2.0 ms`) / **Slice Fade Out** (default `5.0 ms`): dissolvenze anti-click dedicate ai bordi dello slice.
+  - **MIDI:** le note `C1`..`D#2` (`36..36+numSlices-1`) suonano direttamente gli slice del pad selezionato anche senza *Poly Keys*.
 - **Filter:** filtro multimodale *Off / Low-Pass / High-Pass / Band-Pass* con *Cutoff* e *Resonance*.
 - **Output & Mapping:**
   - *Pan* (`-1` sinistra / `+1` destra) e *Gain* (`-48` / `+12 dB`).

@@ -3,6 +3,7 @@
 #include "Envelope.hpp"
 #include "Filter.hpp"
 #include "SampleData.hpp"
+#include "SliceDetector.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -12,7 +13,8 @@ namespace gridlet {
 
 enum class PlayMode : int {
     Classic = 0,
-    OneShot = 1
+    OneShot = 1,
+    Slice   = 2
 };
 
 struct PadParams {
@@ -48,6 +50,19 @@ struct PadParams {
     float gainDb = 0.0f;           // [-48.0, +12.0]
     float velSensitivity = 1.0f;   // [0.0, 1.0] (ReaSamplOmatic5000 style)
 
+    // Slice mode (Ableton Simpler style)
+    SliceBy sliceBy = SliceBy::Transient;
+    SlicePlayback slicePlayback = SlicePlayback::Mono;
+    bool sliceGateMode = false;      // false = Trigger, true = Gate
+    float sliceSensitivity = 0.5f;   // [0.0, 1.0]
+    int sliceMaxSlices = 16;         // power of two: 2, 4, 8, 16 (Transient)
+    int sliceRegions = 8;            // [2, 16] (Regions / Grid)
+    float sliceThresholdAmp = 0.25f; // post-gain amplitude for visual threshold lines
+    float sliceFadeInMs = 2.0f;      // [0.0, 100.0]
+    float sliceFadeOutMs = 5.0f;     // [0.0, 100.0]
+    std::array<float, kMaxSlices> sliceMarkers{}; // normalized [0.0..1.0], sorted
+    int numSlices = 1;               // [1, 16]
+
     int chokeGroup = 0;            // 0 = Off, 1..8 = CHOKE1..CHOKE8
     int midiNote = 36;             // Default assigned by rack (C1 = 36)
     int rootNote = 60;             // Poly/Keyboard root note (C3 = 60)
@@ -65,12 +80,15 @@ public:
 
     void trigger(const SampleData* sample, const PadParams& params,
                  uint8_t midiNote, float velocity, float pitchOffsetSemitones,
-                 uint64_t ageCounter) noexcept {
+                 uint64_t ageCounter,
+                 float sliceStartNorm = -1.0f, float sliceEndNorm = -1.0f) noexcept {
         if (!sample || !sample->isValid()) {
             reset();
             return;
         }
 
+        fOverrideStartNorm = sliceStartNorm;
+        fOverrideEndNorm = sliceEndNorm;
         fSample = sample;
         fMidiNote = midiNote;
         const float vs = std::clamp(params.velSensitivity, 0.0f, 1.0f);
@@ -81,6 +99,7 @@ public:
         fLooping = (params.mode == PlayMode::Classic) && params.loopEnabled;
         fMode = params.mode;
         fReverse = params.reverse;
+        fParamsAtTriggerGate = params.sliceGateMode;
 
         const double maxIdx = static_cast<double>(sample->numFrames - 1);
         double s = std::clamp(static_cast<double>(params.startNorm), 0.0, 1.0) * maxIdx;
@@ -95,17 +114,15 @@ public:
         fFilter.reset();
         fFilter.setParams(params.filterMode, params.filterCutoff, params.filterRes);
 
-        if (fMode == PlayMode::OneShot) {
-            fEnv.setADSR(0.0005f, 0.01f, 1.0f, 0.015f);
-        } else {
-            fEnv.setADSR(params.attackSec, params.decaySec, params.sustain, params.releaseSec);
-        }
+        // ADSR applies to Classic, One-Shot and Slice alike (no fixed override).
+        fEnv.setADSR(params.attackSec, params.decaySec, params.sustain, params.releaseSec);
         fEnv.noteOn();
     }
 
     void noteOff(uint8_t midiNote) noexcept {
         if (!fActive || fMidiNote != midiNote) return;
-        if (fMode == PlayMode::Classic) {
+        if (fMode == PlayMode::Classic ||
+            (fMode == PlayMode::Slice && fParamsAtTriggerGate)) {
             fEnv.noteOff();
         }
     }
@@ -155,14 +172,18 @@ public:
         fMode = params.mode;
         fReverse = params.reverse;
         fLooping = (params.mode == PlayMode::Classic) && params.loopEnabled;
-        if (fMode == PlayMode::Classic) {
-            fEnv.setADSR(params.attackSec, params.decaySec, params.sustain, params.releaseSec);
-        }
+        fEnv.setADSR(params.attackSec, params.decaySec, params.sustain, params.releaseSec);
         fFilter.setParams(params.filterMode, params.filterCutoff, params.filterRes);
 
         const double maxIdx = static_cast<double>(fSample->numFrames - 1);
-        double startF = std::clamp(static_cast<double>(params.startNorm), 0.0, 1.0) * maxIdx;
-        double endF = std::clamp(static_cast<double>(params.endNorm), 0.0, 1.0) * maxIdx;
+        double startNorm = params.startNorm;
+        double endNorm = params.endNorm;
+        if (fMode == PlayMode::Slice && fOverrideStartNorm >= 0.0f && fOverrideEndNorm >= 0.0f) {
+            startNorm = fOverrideStartNorm;
+            endNorm = fOverrideEndNorm;
+        }
+        double startF = std::clamp(startNorm, 0.0, 1.0) * maxIdx;
+        double endF = std::clamp(endNorm, 0.0, 1.0) * maxIdx;
         if (endF < startF + 1.0) {
             endF = std::min(maxIdx, startF + 1.0);
         }
@@ -187,23 +208,28 @@ public:
             return;
         }
 
-        // Non-destructive fade-in / fade-out + short anti-click boundary fade
+        // Dedicated anti-click fades in Slice mode, regular fades otherwise
+        const bool isSlice = (fMode == PlayMode::Slice);
+        const float fadeInMs = isSlice ? params.sliceFadeInMs : params.fadeInMs;
+        const float fadeOutMs = isSlice ? params.sliceFadeOutMs : params.fadeOutMs;
+
         float boundaryFade = 1.0f;
         const double rangeLen = std::max(1.0, endF - startF);
         const double distFromStart = fReverse ? (endF - fPosition) : (fPosition - startF);
         const double distFromEnd   = fReverse ? (fPosition - startF) : (endF - fPosition);
 
-        if (params.fadeInMs > 0.0f) {
-            const double fadeInFrames = std::min(rangeLen * 0.5, static_cast<double>(params.fadeInMs) * 0.001 * fSample->sampleRate);
+        if (fadeInMs > 0.0f) {
+            const double fadeInFrames = std::min(rangeLen * 0.5, static_cast<double>(fadeInMs) * 0.001 * fSample->sampleRate);
             if (fadeInFrames > 1.0 && distFromStart >= 0.0 && distFromStart < fadeInFrames) {
                 boundaryFade *= static_cast<float>(distFromStart / fadeInFrames);
             }
         }
-        const double autoFadeOut = std::min(128.0, rangeLen * 0.25);
-        const double userFadeOut = (params.fadeOutMs > 0.0f)
-            ? std::min(rangeLen * 0.5, static_cast<double>(params.fadeOutMs) * 0.001 * fSample->sampleRate)
+        const double autoFadeOut = isSlice ? 0.0 : std::min(128.0, rangeLen * 0.25);
+        const double userFadeOut = (fadeOutMs > 0.0f)
+            ? std::min(rangeLen * 0.5, static_cast<double>(fadeOutMs) * 0.001 * fSample->sampleRate)
             : 0.0;
-        const double effFadeOut = std::max(fLooping ? 0.0 : autoFadeOut, userFadeOut);
+        const double effFadeOut = std::max(fLooping ? 0.0 : autoFadeOut,
+                                          std::max(userFadeOut, isSlice ? 8.0 : 0.0));
         if (!fLooping && effFadeOut > 1.0 && distFromEnd >= 0.0 && distFromEnd < effFadeOut) {
             boundaryFade *= static_cast<float>(distFromEnd / effFadeOut);
         }
@@ -271,6 +297,8 @@ private:
     double fPosition = 0.0;
     double fStartFrame = 0.0;
     double fEndFrame = 0.0;
+    float fOverrideStartNorm = -1.0f;
+    float fOverrideEndNorm = -1.0f;
     float fVelocity = 1.0f;
     float fPitchOffsetSemitones = 0.0f;
     uint64_t fAge = 0;
@@ -278,6 +306,7 @@ private:
     bool fActive = false;
     bool fLooping = false;
     bool fReverse = false;
+    bool fParamsAtTriggerGate = false;
     PlayMode fMode = PlayMode::OneShot;
 
     Envelope fEnv;

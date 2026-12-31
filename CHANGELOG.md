@@ -2,6 +2,27 @@
 
 All notable changes to **Gridlet Sampler** are documented in this file.
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- **ADSR envelope in One-Shot mode:** Attack, Decay, Sustain, Release now actually shape One-Shot playback (note-off is still ignored); transparent ADSR overlay is available in both Classic and One-Shot.
+- **Ableton Simpler-style Slice mode** (`Classic | One-Shot | Slice`):
+  - Mutually exclusive `Slice By` strategies: `Transient`, `Regions` (Grid), `Manual`.
+  - **Live cut preview:** all cuts `1..16` are drawn on the waveform in every Slice mode; double-click empty space to add a marker, drag to move, double-click / right-click a marker to remove (marker `1` stays anchored at `0.0`).
+  - **Enhanced transient slicing:** power-of-two max slice counts `2 | 4 | 8 | 16`, visible `+thresh` / `-thresh` horizontal lines, ~6 ms RMS flux onset detection with 40 ms refractory period, and **post-gain analysis** (`gainLinear = 10^(gainDb/20)`) with gain-scaled waveform so the displayed threshold matches the analyzed signal.
+  - **Playback controls:** `Mono` / `Poly` / `Thru`, `Trigger` / `Gate`, dedicated anti-click `Slice Fade In` (`2.0 ms`) and `Slice Fade Out` (`5.0 ms`).
+  - **Direct MIDI slice mapping:** notes `C1`..`D#2` (`36..36+numSlices-1`) trigger the corresponding slice of the selected Slice pad even with `Poly Keys` off.
+  - **`Slice -> 16`** copies the current slices to pads `1..N` of the currently selected bank (`A/B/C/D`) as One-Shot pads sharing the same audio buffer (no memory duplication).
+- **JSON state v3** storing all Slice parameters and markers, fully backward compatible with v1/v2 states.
+- **Loader-thread sample cache** to decode a file once and share its buffer across pads.
+
+### Changed
+- Version bumped to `0.4.0` in `CMakeLists.txt` and `GridletPlugin.cpp`.
+- `README.md` and `AGENT_CONTEXT.md` updated with the new Slice/ADSR controls.
+
+### Tests
+- Added 5 headless DSP test groups: `SliceDetector` (4 synthetic impulses, post-gain boost, regions), `sanitizeMarkers`, Slice playback (`Mono`/`Poly`/`Thru`, `Trigger`/`Gate`), One-Shot ADSR, and JSON v3 round-trip + v1/v2 compatibility.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

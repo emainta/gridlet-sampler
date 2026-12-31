@@ -5,6 +5,7 @@
 #include "KitArchive.hpp"
 #include "PadEngine.hpp"
 #include "SampleData.hpp"
+#include "SliceDetector.hpp"
 #include "StateSerializer.hpp"
 #include "Voice.hpp"
 
@@ -302,18 +303,226 @@ static void testStateSerializationAndZip() {
     CHECK(!StateSerializer::deserialize("{truncated", bad), "Truncated JSON rejected gracefully");
 }
 
+static void testSliceDetector() {
+    constexpr uint32_t kSr = 44100;
+    std::vector<float> loop(kSr, 0.0f);
+    for (int hit = 0; hit < 4; ++hit) {
+        const uint32_t base = static_cast<uint32_t>(hit * (kSr / 4));
+        for (uint32_t i = 0; i < 2000 && base + i < kSr; ++i) {
+            loop[base + i] = std::exp(-static_cast<float>(i) / 400.0f);
+        }
+    }
+    auto sample = SampleData::createFromInterleaved(loop.data(), kSr, 1, kSr, "loop4.wav", 1);
+    const SliceResult r = SliceDetector::detectTransients(*sample, 0.6f, 16, 0.0f);
+    CHECK(r.numSlices == 4, "Transient detector finds the 4 main impulses");
+    const float expected[4] = {0.0f, 0.25f, 0.5f, 0.75f};
+    for (int i = 0; i < std::min(r.numSlices, 4); ++i) {
+        CHECK(std::abs(r.markers[static_cast<size_t>(i)] - expected[i]) < 0.03f,
+              "Detected marker aligns with impulse position");
+    }
+    CHECK(r.thresholdAmp > 0.0f && r.thresholdAmp <= 1.0f,
+          "Post-gain visual threshold amplitude is valid");
+    for (int i = 1; i < r.numSlices; ++i) {
+        const float secGap = (r.markers[static_cast<size_t>(i)] - r.markers[static_cast<size_t>(i - 1)])
+                             * sample->getDurationSeconds();
+        CHECK(secGap >= 0.039f, "Refractory period >= 40 ms between cuts");
+    }
+
+    // Power-of-two clamping
+    CHECK(SliceDetector::clampPowerOfTwo(1) == 2, "clampPowerOfTwo(1) == 2");
+    CHECK(SliceDetector::clampPowerOfTwo(3) == 2, "clampPowerOfTwo(3) == 2");
+    CHECK(SliceDetector::clampPowerOfTwo(5) == 4, "clampPowerOfTwo(5) == 4");
+    CHECK(SliceDetector::clampPowerOfTwo(9) == 8, "clampPowerOfTwo(9) == 8");
+    CHECK(SliceDetector::clampPowerOfTwo(100) == 16, "clampPowerOfTwo(100) == 16");
+
+    // Post-gain analysis: quiet sample becomes detectable after +12 dB gain
+    std::vector<float> quiet(kSr, 0.0f);
+    for (int hit = 0; hit < 4; ++hit) {
+        const uint32_t base = static_cast<uint32_t>(hit * (kSr / 4));
+        for (uint32_t i = 0; i < 2000 && base + i < kSr; ++i) {
+            quiet[base + i] = 0.03f * std::exp(-static_cast<float>(i) / 400.0f);
+        }
+    }
+    auto quietSample = SampleData::createFromInterleaved(quiet.data(), kSr, 1, kSr, "quiet.wav", 2);
+    const SliceResult dry = SliceDetector::detectTransients(*quietSample, 0.6f, 16, 0.0f);
+    const SliceResult boosted = SliceDetector::detectTransients(*quietSample, 0.6f, 16, 12.0f);
+    CHECK(boosted.numSlices > dry.numSlices, "Post-gain boost increases detected transients");
+
+    const SliceResult regions = SliceDetector::detectRegions(8);
+    CHECK(regions.numSlices == 8, "Regions detector returns 8 equal slices");
+    CHECK(std::abs(regions.markers[4] - 0.5f) < 1e-5f, "Regions are evenly spaced");
+}
+
+static void testSanitizeMarkers() {
+    std::array<float, kMaxSlices> m{};
+    m[0] = 0.6f; m[1] = -0.2f; m[2] = 0.3f; m[3] = 0.3f; m[4] = 2.0f;
+    int count = 5;
+    SliceDetector::sanitizeMarkers(m, count);
+    CHECK(count >= 1 && count <= kMaxSlices, "Marker count clamped");
+    CHECK(std::abs(m[0]) < 1e-6f, "First marker anchored at 0.0");
+    for (int i = 0; i < count; ++i) {
+        CHECK(m[static_cast<size_t>(i)] >= 0.0f && m[static_cast<size_t>(i)] <= 1.0f,
+              "Marker within [0, 1]");
+        if (i > 0) CHECK(m[static_cast<size_t>(i)] > m[static_cast<size_t>(i - 1)],
+                         "Markers strictly ascending");
+    }
+
+    std::array<float, kMaxSlices> many{};
+    for (int i = 0; i < kMaxSlices; ++i) many[static_cast<size_t>(i)] = 0.02f * static_cast<float>(i);
+    int big = 32;
+    SliceDetector::sanitizeMarkers(many, big);
+    CHECK(big == kMaxSlices, "Marker count capped at 16");
+}
+
+static void testSlicePlaybackModes() {
+    constexpr uint32_t kSr = 44100;
+    std::vector<float> tone(kSr, 0.5f);
+    auto sample = SampleData::createFromInterleaved(tone.data(), kSr, 1, kSr, "tone.wav", 3);
+
+    PadParams p;
+    p.mode = PlayMode::Slice;
+    p.slicePlayback = SlicePlayback::Mono;
+    p.sliceGateMode = false;
+    p.numSlices = 4;
+    p.sliceMarkers = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+    p.sliceFadeInMs = 2.0f;
+    p.sliceFadeOutMs = 5.0f;
+
+    PadEngine pad;
+    pad.setSampleRate(static_cast<float>(kSr));
+    pad.getParams() = p;
+    pad.publishSample(sample.get(), false); // shared buffer owned by caller
+    pad.syncPendingSample();
+
+    pad.trigger(37, 1.0f, 0.0f, 0.25f, 0.50f); // slice 2
+    for (int i = 0; i < 1000; ++i) { float l, r; pad.renderFrame(l, r, true); }
+    CHECK(pad.getActiveVoiceCount() == 1, "Slice/Mono has 1 active voice");
+
+    pad.trigger(38, 1.0f, 0.0f, 0.50f, 0.75f); // slice 3 chokes previous
+    for (int i = 0; i < 1000; ++i) { float l, r; pad.renderFrame(l, r, true); }
+    CHECK(pad.getActiveVoiceCount() == 1, "New trigger in Slice/Mono chokes previous slice voice");
+
+    pad.panicStop();
+    pad.getParams().slicePlayback = SlicePlayback::Poly;
+    pad.trigger(37, 1.0f, 0.0f, 0.25f, 0.50f);
+    for (int i = 0; i < 1000; ++i) { float l, r; pad.renderFrame(l, r, true); }
+    pad.trigger(38, 1.0f, 0.0f, 0.50f, 0.75f);
+    for (int i = 0; i < 1000; ++i) { float l, r; pad.renderFrame(l, r, true); }
+    CHECK(pad.getActiveVoiceCount() == 2, "Slice/Poly keeps both slice voices active");
+
+    pad.panicStop();
+    pad.getParams().slicePlayback = SlicePlayback::Thru;
+    pad.getParams().sliceGateMode = true;
+    pad.trigger(37, 1.0f, 0.0f, 0.25f, 1.0f); // Thru: plays to end of sample
+    for (int i = 0; i < 25000; ++i) { float l, r; pad.renderFrame(l, r, true); }
+    CHECK(pad.getActiveVoiceCount() == 1, "Slice/Thru continues past sliceMarkers[i+1]");
+
+    pad.noteOff(37);
+    for (int i = 0; i < 5000; ++i) { float l, r; pad.renderFrame(l, r, true); }
+    CHECK(pad.getActiveVoiceCount() == 0, "Slice/Gate noteOff releases the voice");
+}
+
+static void testOneShotEnvelope() {
+    constexpr uint32_t kSr = 44100;
+    std::vector<float> tone(static_cast<size_t>(kSr / 5), 0.5f); // 200 ms
+    auto sample = SampleData::createFromInterleaved(tone.data(), static_cast<uint32_t>(tone.size()), 1, kSr, "short.wav", 4);
+
+    PadParams slow;
+    slow.mode = PlayMode::OneShot;
+    slow.attackSec = 0.05f; // 50 ms
+    slow.decaySec = 0.01f;
+    slow.sustain = 1.0f;
+    slow.releaseSec = 0.01f;
+
+    Voice v;
+    v.setHostSampleRate(static_cast<float>(kSr));
+    v.trigger(sample.get(), slow, 36, 1.0f, 0.0f, 1);
+    float slowFirst = 0.0f;
+    for (int i = 0; i < 100; ++i) {
+        float l = 0.0f, r = 0.0f;
+        v.renderFrame(slow, l, r);
+        if (i == 50) slowFirst = l;
+    }
+    // One-Shot ignores noteOff
+    v.noteOff(36);
+    CHECK(v.isActive(), "One-Shot ignores noteOff");
+    for (int i = 0; i < 500; ++i) {
+        float l = 0.0f, r = 0.0f;
+        v.renderFrame(slow, l, r);
+    }
+    CHECK(v.isActive(), "One-Shot still active past noteOff");
+
+    PadParams fast = slow;
+    fast.attackSec = 0.0005f;
+    v.trigger(sample.get(), fast, 36, 1.0f, 0.0f, 2);
+    float fastFirst = 0.0f;
+    for (int i = 0; i < 100; ++i) {
+        float l = 0.0f, r = 0.0f;
+        v.renderFrame(fast, l, r);
+        if (i == 50) fastFirst = l;
+    }
+    CHECK(fastFirst > slowFirst * 3.0f, "One-Shot ADSR Attack actually shapes the first samples");
+}
+
+static void testSliceStateV3AndBackwardCompat() {
+    KitState src;
+    src.pads[0].mode = PlayMode::Slice;
+    src.pads[0].sliceBy = SliceBy::Manual;
+    src.pads[0].slicePlayback = SlicePlayback::Thru;
+    src.pads[0].sliceGateMode = true;
+    src.pads[0].sliceSensitivity = 0.72f;
+    src.pads[0].sliceMaxSlices = 4;
+    src.pads[0].sliceRegions = 16;
+    src.pads[0].sliceThresholdAmp = 0.123f;
+    src.pads[0].sliceFadeInMs = 3.5f;
+    src.pads[0].sliceFadeOutMs = 7.5f;
+    src.pads[0].sliceMarkers = {0.0f, 0.2f, 0.4f, 0.7f};
+    src.pads[0].numSlices = 4;
+
+    const std::string json = StateSerializer::serialize(src);
+    CHECK(json.find("\"version\":3") != std::string::npos, "State serialized as JSON v3");
+    KitState dst;
+    CHECK(StateSerializer::deserialize(json, dst), "v3 JSON deserializes cleanly");
+    const PadParams& d = dst.pads[0];
+    CHECK(d.mode == PlayMode::Slice, "Slice mode round-trips");
+    CHECK(d.sliceBy == SliceBy::Manual, "sliceBy round-trips");
+    CHECK(d.slicePlayback == SlicePlayback::Thru, "slicePlayback round-trips");
+    CHECK(d.sliceGateMode == true, "sliceGateMode round-trips");
+    CHECK(std::abs(d.sliceSensitivity - 0.72f) < 1e-4f, "sliceSensitivity round-trips");
+    CHECK(d.sliceMaxSlices == 4, "sliceMaxSlices round-trips");
+    CHECK(d.sliceRegions == 16, "sliceRegions round-trips");
+    CHECK(std::abs(d.sliceFadeInMs - 3.5f) < 1e-4f, "sliceFadeInMs round-trips");
+    CHECK(std::abs(d.sliceFadeOutMs - 7.5f) < 1e-4f, "sliceFadeOutMs round-trips");
+    CHECK(d.numSlices == 4, "numSlices round-trips");
+    CHECK(std::abs(d.sliceMarkers[3] - 0.7f) < 1e-4f, "sliceMarkers round-trip");
+
+    // v2 state without any slice fields must load with safe defaults
+    const std::string minimal = "{\"version\":2,\"selectedPad\":0,\"pads\":[{\"mode\":1,\"gain\":-2.0}]}";
+    KitState legacyState;
+    CHECK(StateSerializer::deserialize(minimal, legacyState), "Legacy v2 JSON without slice fields deserializes");
+    CHECK(legacyState.pads[0].mode == PlayMode::OneShot, "Legacy mode=1 maps to OneShot");
+    CHECK(legacyState.pads[0].sliceBy == SliceBy::Transient, "Legacy sliceBy defaults to Transient");
+    CHECK(legacyState.pads[0].numSlices == 1, "Legacy numSlices defaults to 1");
+    CHECK(legacyState.pads[0].mode != PlayMode::Slice, "Legacy pad is not in Slice mode");
+}
+
 int main() {
     testEnvelope();
     testFilter();
     testChokeManager();
     testMultiPlayheadsAndMono();
     testAutoSlicer();
+    testSliceDetector();
+    testSanitizeMarkers();
+    testSlicePlaybackModes();
+    testOneShotEnvelope();
+    testSliceStateV3AndBackwardCompat();
     testResamplingAndReverse();
     testCorruptAndMissingFiles();
     testStateSerializationAndZip();
 
     if (gFailures == 0) {
-        std::cout << "All Gridlet Sampler v0.2 DSP tests passed.\n";
+        std::cout << "All Gridlet Sampler v0.4 DSP tests passed.\n";
         return 0;
     }
     std::cerr << gFailures << " test(s) failed.\n";

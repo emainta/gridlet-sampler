@@ -1,7 +1,6 @@
 #include "DistrhoUI.hpp"
 #include "Window.hpp"
 
-#include "AutoSlicer.hpp"
 #include "ChokeManager.hpp"
 #include "GridletParams.hpp"
 #include "GridletTheme.hpp"
@@ -9,6 +8,7 @@
 #include "KitArchive.hpp"
 #include "PadGridWidget.hpp"
 #include "SampleData.hpp"
+#include "SliceDetector.hpp"
 #include "StateSerializer.hpp"
 #include "WaveformWidget.hpp"
 
@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -213,8 +214,7 @@ protected:
         // Waveform panel
         gridlet::ui::WaveformCallbacks wfCb;
         wfCb.onParamsChanged = [this](const gridlet::PadParams& updated) {
-            fPads[static_cast<size_t>(fSelectedPad)] = updated;
-            pushPadPatch(fSelectedPad);
+            applyPadParams(fSelectedPad, updated);
         };
         wfCb.onNameChanged = [this](const std::string& newName) {
             fPadNames[static_cast<size_t>(fSelectedPad)] = newName;
@@ -233,11 +233,8 @@ protected:
         wfCb.onNormalizeClick = [this]() {
             normalizeSelectedPad();
         };
-        wfCb.onSliceGrid = [this](int numSlices) {
-            sliceSelectedPadByGrid(numSlices);
-        };
-        wfCb.onSliceTransients = [this](float sens, int maxSlices) {
-            sliceSelectedPadByTransients(sens, maxSlices);
+        wfCb.onSliceTo16 = [this]() {
+            sliceTo16Pads();
         };
 
         const gridlet::SampleData* activePreview = fPreviews[static_cast<size_t>(fSelectedPad)].get();
@@ -268,8 +265,7 @@ protected:
             if (fAutoplay) triggerAudition();
         };
         pgCb.onPadParamsChanged = [this](int pad, const gridlet::PadParams& updated) {
-            fPads[static_cast<size_t>(pad)] = updated;
-            pushPadPatch(pad);
+            applyPadParams(pad, updated);
         };
 
         fPadGrid.draw(fSelectedBank, fSelectedPad, fPads, fSampleNames, fPadNames, fBankLeds,
@@ -280,8 +276,7 @@ protected:
         // Inspector panel
         gridlet::ui::InspectorCallbacks icb;
         icb.onParamsChanged = [this](const gridlet::PadParams& updated) {
-            fPads[static_cast<size_t>(fSelectedPad)] = updated;
-            pushPadPatch(fSelectedPad);
+            applyPadParams(fSelectedPad, updated);
         };
         icb.onNameChanged = [this](const std::string& newName) {
             fPadNames[static_cast<size_t>(fSelectedPad)] = newName;
@@ -290,6 +285,9 @@ protected:
         icb.onShowEnvChanged = [this](bool show) {
             fShowEnvOverlay = show;
             setParameterValue(gridlet::kParamShowEnvOverlay, show ? 1.0f : 0.0f);
+        };
+        icb.onSliceTo16 = [this]() {
+            sliceTo16Pads();
         };
 
         fInspector.draw(fSelectedPad,
@@ -485,6 +483,7 @@ private:
             if (ks.samplePaths[static_cast<size_t>(i)] != fSamplePaths[static_cast<size_t>(i)]) {
                 loadPreviewForPad(i, ks.samplePaths[static_cast<size_t>(i)]);
             }
+            recomputeSlicePreview(i);
         }
     }
 
@@ -493,6 +492,7 @@ private:
         const std::string msg = std::to_string(pad) + "|" + path;
         setState(gridlet::kStateLoadSample, msg.c_str());
         loadPreviewForPad(pad, path);
+        recomputeSlicePreview(pad);
         repaint();
     }
 
@@ -513,55 +513,91 @@ private:
         if (peak < 1e-5f) return;
         const float gainDb = std::clamp(-20.0f * std::log10(peak), -48.0f, 12.0f);
         fPads[static_cast<size_t>(fSelectedPad)].gainDb = gainDb;
+        recomputeSlicePreview(fSelectedPad); // post-gain transient analysis
         pushPadPatch(fSelectedPad);
         repaint();
     }
 
-    void applySlices(const std::vector<gridlet::SliceRegion>& slices) {
-        if (slices.empty()) return;
+    void applyPadParams(int pad, gridlet::PadParams updated) {
+        if (pad < 0 || pad >= gridlet::kNumPads) return;
+        const bool enteringSlice = (updated.mode == gridlet::PlayMode::Slice &&
+                                    fPads[static_cast<size_t>(pad)].mode != gridlet::PlayMode::Slice);
+        if (enteringSlice) {
+            updated.sliceBy = gridlet::SliceBy::Transient;
+        }
+        fPads[static_cast<size_t>(pad)] = updated;
+        if (updated.mode == gridlet::PlayMode::Slice) {
+            recomputeSlicePreview(pad);
+        }
+        pushPadPatch(pad);
+    }
+
+    // Off-audio-thread live recalculation of markers and visual threshold.
+    // Triggered on sample, SliceBy, sensitivity, maxSlices, regions, gainDb changes.
+    void recomputeSlicePreview(int pad) {
+        if (pad < 0 || pad >= gridlet::kNumPads) return;
+        gridlet::PadParams& p = fPads[static_cast<size_t>(pad)];
+        if (p.mode != gridlet::PlayMode::Slice) return;
+        const gridlet::SampleData* sample = fPreviews[static_cast<size_t>(pad)].get();
+        if (!sample || !sample->isValid()) return;
+
+        gridlet::SliceResult res = gridlet::SliceDetector::singleSlice();
+        switch (p.sliceBy) {
+        case gridlet::SliceBy::Transient:
+            res = gridlet::SliceDetector::detectTransients(*sample, p.sliceSensitivity,
+                                                           p.sliceMaxSlices, p.gainDb);
+            break;
+        case gridlet::SliceBy::Regions:
+            res = gridlet::SliceDetector::detectRegions(p.sliceRegions);
+            break;
+        case gridlet::SliceBy::Manual:
+            res.markers = p.sliceMarkers;
+            res.numSlices = p.numSlices;
+            res.thresholdAmp = p.sliceThresholdAmp;
+            gridlet::SliceDetector::sanitizeMarkers(res.markers, res.numSlices);
+            break;
+        }
+        p.sliceMarkers = res.markers;
+        p.numSlices = res.numSlices;
+        p.sliceThresholdAmp = res.thresholdAmp;
+    }
+
+    // Copies the slices of the selected Slice pad into pads 1..N of the currently
+    // selected bank (BANK A / B / C / D), without duplicating the sample buffer.
+    void sliceTo16Pads() {
         const int srcPad = fSelectedPad;
         const std::string srcPath = fSamplePaths[static_cast<size_t>(srcPad)];
-        if (srcPath.empty()) return;
-        const gridlet::PadParams baseParams = fPads[static_cast<size_t>(srcPad)];
+        const gridlet::PadParams src = fPads[static_cast<size_t>(srcPad)];
+        if (srcPath.empty() || src.mode != gridlet::PlayMode::Slice) return;
+
+        const int count = std::clamp(src.numSlices, 1, gridlet::kPadsPerBank);
+        const int bankBase = fSelectedBank * gridlet::kPadsPerBank;
         const std::string baseName = !fPadNames[static_cast<size_t>(srcPad)].empty()
                                          ? fPadNames[static_cast<size_t>(srcPad)]
                                          : fSampleNames[static_cast<size_t>(srcPad)];
 
-        for (size_t i = 0; i < slices.size(); ++i) {
-            const int dstPad = srcPad + static_cast<int>(i);
-            if (dstPad >= gridlet::kNumPads) break;
-            gridlet::PadParams np = baseParams;
-            np.startNorm = slices[i].startNorm;
-            np.endNorm = slices[i].endNorm;
-            np.loopStartNorm = slices[i].startNorm;
-            np.loopEndNorm = slices[i].endNorm;
+        for (int i = 0; i < count; ++i) {
+            const int dstPad = bankBase + i;
+            gridlet::PadParams np = src;
+            np.mode = gridlet::PlayMode::OneShot;
+            np.startNorm = src.sliceMarkers[static_cast<size_t>(i)];
+            np.endNorm = (i + 1 >= count) ? 1.0f : src.sliceMarkers[static_cast<size_t>(i + 1)];
+            np.loopStartNorm = np.startNorm;
+            np.loopEndNorm = np.endNorm;
+            np.fadeInMs = src.sliceFadeInMs;
+            np.fadeOutMs = src.sliceFadeOutMs;
+            np.numSlices = 1;
             np.midiNote = fPads[static_cast<size_t>(dstPad)].midiNote;
             fPads[static_cast<size_t>(dstPad)] = np;
             fSamplePaths[static_cast<size_t>(dstPad)] = srcPath;
             fSampleNames[static_cast<size_t>(dstPad)] = gridlet::SampleData::extractDisplayName(srcPath);
-            if (dstPad != srcPad) {
-                loadPreviewForPad(dstPad, srcPath);
-            }
             char nameBuf[48];
-            std::snprintf(nameBuf, sizeof(nameBuf), "%s %zu", baseName.substr(0, 8).c_str(), i + 1);
+            std::snprintf(nameBuf, sizeof(nameBuf), "%s %d", baseName.substr(0, 8).c_str(), i + 1);
             fPadNames[static_cast<size_t>(dstPad)] = nameBuf;
+            loadPreviewForPad(dstPad, srcPath);
         }
         pushFullKitStateToPlugin(buildCurrentKitState());
         repaint();
-    }
-
-    void sliceSelectedPadByGrid(int numSlices) {
-        const auto& p = fPads[static_cast<size_t>(fSelectedPad)];
-        auto slices = gridlet::AutoSlicer::sliceByGrid(numSlices, p.startNorm, p.endNorm);
-        applySlices(slices);
-    }
-
-    void sliceSelectedPadByTransients(float sensitivity, int maxSlices) {
-        const auto* sample = fPreviews[static_cast<size_t>(fSelectedPad)].get();
-        if (!sample || !sample->isValid()) return;
-        const auto& p = fPads[static_cast<size_t>(fSelectedPad)];
-        auto slices = gridlet::AutoSlicer::sliceByTransients(*sample, sensitivity, maxSlices, p.startNorm, p.endNorm);
-        applySlices(slices);
     }
 
     void loadPreviewForPad(int pad, const std::string& path) {
@@ -573,9 +609,14 @@ private:
             return;
         }
         fSampleNames[static_cast<size_t>(pad)] = gridlet::SampleData::extractDisplayName(path);
-        auto sample = gridlet::loadSampleFromFile(path, nullptr);
-        if (sample) fPreviews[static_cast<size_t>(pad)] = std::move(sample);
-        else fPreviews[static_cast<size_t>(pad)].reset();
+        auto it = fPreviewCache.find(path);
+        if (it == fPreviewCache.end()) {
+            auto sample = gridlet::loadSampleFromFile(path, nullptr);
+            if (sample) {
+                it = fPreviewCache.emplace(path, std::shared_ptr<gridlet::SampleData>(std::move(sample))).first;
+            }
+        }
+        fPreviews[static_cast<size_t>(pad)] = (it != fPreviewCache.end()) ? it->second : nullptr;
     }
 
     struct DropEvent {
@@ -697,7 +738,8 @@ private:
     std::array<std::string, gridlet::kNumPads> fSamplePaths{};
     std::array<std::string, gridlet::kNumPads> fSampleNames{};
     std::array<std::string, gridlet::kNumPads> fPadNames{};
-    std::array<std::unique_ptr<gridlet::SampleData>, gridlet::kNumPads> fPreviews{};
+    std::array<std::shared_ptr<gridlet::SampleData>, gridlet::kNumPads> fPreviews{};
+    std::unordered_map<std::string, std::shared_ptr<gridlet::SampleData>> fPreviewCache;
     std::array<float, gridlet::kPadsPerBank> fBankLeds{};
     std::array<float, gridlet::kVoicesPerPad> fPlayheads{};
 

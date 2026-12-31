@@ -14,9 +14,11 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 START_NAMESPACE_DISTRHO
 
@@ -47,7 +49,7 @@ protected:
     const char* getMaker() const override { return DISTRHO_PLUGIN_BRAND; }
     const char* getHomePage() const override { return DISTRHO_PLUGIN_URI; }
     const char* getLicense() const override { return "ISC"; }
-    uint32_t getVersion() const override { return d_version(0, 3, 0); }
+    uint32_t getVersion() const override { return d_version(0, 4, 0); }
     int64_t getUniqueId() const override { return d_cconst('G', 'r', 'd', 'S'); }
 
     void initAudioPort(bool input, uint32_t index, AudioPort& port) override {
@@ -439,12 +441,27 @@ private:
             }
 
             if (req.path.empty()) {
-                fPads[static_cast<size_t>(req.padIndex)].publishSample(nullptr);
+                fPads[static_cast<size_t>(req.padIndex)].publishSample(nullptr, false);
             } else {
-                auto sample = gridlet::loadSampleFromFile(req.path, nullptr);
-                if (sample) {
-                    fPads[static_cast<size_t>(req.padIndex)].publishSample(sample.release());
+                // Buffer-sharing cache: loading the same file for multiple pads
+                // (e.g. Slice -> 16) decodes it only once and shares the buffer.
+                gridlet::SampleData* sharedPtr = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(fLoaderMutex);
+                    const auto it = fSampleCache.find(req.path);
+                    if (it != fSampleCache.end()) {
+                        sharedPtr = it->second.get();
+                    }
                 }
+                if (!sharedPtr) {
+                    auto loaded = gridlet::loadSampleFromFile(req.path, nullptr);
+                    if (loaded) {
+                        sharedPtr = loaded.get();
+                        std::lock_guard<std::mutex> lock(fLoaderMutex);
+                        fSampleCache.emplace(req.path, std::shared_ptr<gridlet::SampleData>(loaded.release()));
+                    }
+                }
+                fPads[static_cast<size_t>(req.padIndex)].publishSample(sharedPtr, false);
             }
 
             for (auto& pad : fPads) {
@@ -460,14 +477,16 @@ private:
         return false;
     }
 
-    void triggerPad(int padIdx, uint8_t midiNote, float velocity, float pitchOffsetSemitones) noexcept {
+    void triggerPad(int padIdx, uint8_t midiNote, float velocity, float pitchOffsetSemitones,
+                    float sliceStartNorm = -1.0f, float sliceEndNorm = -1.0f) noexcept {
         if (padIdx < 0 || padIdx >= gridlet::kNumPads) return;
         for (int other = 0; other < gridlet::kNumPads; ++other) {
             if (fChoke.shouldChoke(padIdx, other)) {
                 fPads[static_cast<size_t>(other)].chokeAll();
             }
         }
-        fPads[static_cast<size_t>(padIdx)].trigger(midiNote, velocity, pitchOffsetSemitones);
+        fPads[static_cast<size_t>(padIdx)].trigger(midiNote, velocity, pitchOffsetSemitones,
+                                                   sliceStartNorm, sliceEndNorm);
     }
 
     void handleMidiEvent(const MidiEvent& ev) noexcept {
@@ -481,6 +500,24 @@ private:
 
         if (isNoteOn) {
             const float normVel = static_cast<float>(vel) / 127.0f;
+
+            // Precedenza routing MIDI in modalita' Slice: C1..D#2 (36..36+numSlices-1)
+            // attivano direttamente lo slice corrispondente anche senza Poly Keys.
+            const int selPad = std::clamp(fSelectedPad.load(std::memory_order_relaxed), 0, gridlet::kNumPads - 1);
+            const gridlet::PadParams& selParams = fPads[static_cast<size_t>(selPad)].getParams();
+            const int numSlices = std::clamp(selParams.numSlices, 1, gridlet::kMaxSlices);
+            if (selParams.mode == gridlet::PlayMode::Slice &&
+                note >= 36 && static_cast<int>(note) < 36 + numSlices) {
+                const int sliceIdx = static_cast<int>(note) - 36;
+                const float startNorm = std::clamp(selParams.sliceMarkers[static_cast<size_t>(sliceIdx)], 0.0f, 1.0f);
+                const float endNorm = (selParams.slicePlayback == gridlet::SlicePlayback::Thru ||
+                                       sliceIdx + 1 >= numSlices)
+                    ? 1.0f
+                    : std::clamp(selParams.sliceMarkers[static_cast<size_t>(sliceIdx + 1)], 0.0f, 1.0f);
+                triggerPad(selPad, note, normVel, 0.0f, startNorm, endNorm);
+                return;
+            }
+
             if (fPolyMode.load(std::memory_order_relaxed)) {
                 const int sel = std::clamp(fSelectedPad.load(std::memory_order_relaxed), 0, gridlet::kNumPads - 1);
                 const int root = fPads[static_cast<size_t>(sel)].getParams().rootNote;
@@ -494,8 +531,15 @@ private:
                 }
             }
         } else if (isNoteOff) {
+            const int sel = std::clamp(fSelectedPad.load(std::memory_order_relaxed), 0, gridlet::kNumPads - 1);
+            const gridlet::PadParams& selParams = fPads[static_cast<size_t>(sel)].getParams();
+            const int numSlices = std::clamp(selParams.numSlices, 1, gridlet::kMaxSlices);
+            if (selParams.mode == gridlet::PlayMode::Slice &&
+                note >= 36 && static_cast<int>(note) < 36 + numSlices) {
+                // Slice/Gate release follows the slice note even when Poly Keys is off.
+                fPads[static_cast<size_t>(sel)].noteOff(note);
+            }
             if (fPolyMode.load(std::memory_order_relaxed)) {
-                const int sel = std::clamp(fSelectedPad.load(std::memory_order_relaxed), 0, gridlet::kNumPads - 1);
                 fPads[static_cast<size_t>(sel)].noteOff(note);
             } else {
                 for (int i = 0; i < gridlet::kNumPads; ++i) {
@@ -526,6 +570,7 @@ private:
     std::condition_variable fLoaderCv;
     std::deque<LoadRequest> fLoadQueue;
     std::atomic<bool> fLoaderRunning{false};
+    std::unordered_map<std::string, std::shared_ptr<gridlet::SampleData>> fSampleCache;
 
     DISTRHO_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(GridletPlugin)
 };
